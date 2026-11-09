@@ -151,7 +151,7 @@ func (c *fakeChain) CheckTSpendHasVotes(prevHash chainhash.Hash, tspend *dcrutil
 // FetchUtxoEntry returns the requested unspent transaction output from the
 // mocked utxos.
 func (c *fakeChain) FetchUtxoEntry(outpoint wire.OutPoint) (*blockchain.UtxoEntry, error) {
-	return c.utxos.LookupEntry(outpoint), c.fetchUtxoEntryErr
+	return c.utxos.LookupEntry(outpoint).Clone(), c.fetchUtxoEntryErr
 }
 
 // FetchUtxoView loads unspent transaction outputs for the inputs referenced by

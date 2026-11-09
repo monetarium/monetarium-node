@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/monetarium/monetarium-node/blockchain/stake"
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/dcrutil"
@@ -195,6 +196,173 @@ func TestNewBlockTemplate(t *testing.T) {
 		harness.chainParams)
 	if err != nil {
 		t.Fatalf("unexpected error when checking block sanity: %v", err)
+	}
+}
+
+// TestNewBlockTemplateDisapprovedTipChain ensures that when the regular tree of
+// the tip is known to be disapproved, a transaction from that tree that is back
+// in the mempool and a mempool transaction spending it both go into the
+// template, with the spender's fraud proof pointing into the new block rather
+// than at the disapproved tip.
+func TestNewBlockTemplateDisapprovedTipChain(t *testing.T) {
+	t.Parallel()
+
+	harness, spendableOuts, err := newMiningHarness(chaincfg.MainNetParams())
+	if err != nil {
+		t.Fatalf("error creating mining harness: %v", err)
+	}
+	address, err := stdaddr.DecodeAddress("Msepfi5oGbZFsiaHkLHRo8R23bqgmy84RUf",
+		harness.chainParams)
+	if err != nil {
+		t.Fatalf("error decoding address: %v", err)
+	}
+	applyTxFee := func(fee int64) func(*wire.MsgTx) {
+		return func(tx *wire.MsgTx) {
+			tx.TxOut[0].Value -= fee
+		}
+	}
+
+	// Confirmed outputs: one for each ticket and one for tx A.
+	const numVotes = 5
+	baseTx, err := harness.CreateSignedTx(spendableOuts, numVotes+1)
+	if err != nil {
+		t.Fatalf("unable to create transaction: %v", err)
+	}
+	harness.AddFakeUTXO(baseTx, harness.chain.bestState.Height, 1,
+		harness.chain.isTreasuryAgendaActive)
+
+	ticketHashes := make([]chainhash.Hash, numVotes)
+	tickets := make([]*dcrutil.Tx, numVotes)
+	for i := 0; i < numVotes; i++ {
+		fundTx, err := harness.CreateSignedTx([]spendableOutput{
+			txOutToSpendableOut(baseTx, uint32(i), wire.TxTreeRegular)}, 1,
+			applyTxFee(5000))
+		if err != nil {
+			t.Fatalf("unable to create transaction: %v", err)
+		}
+		ticket, err := harness.CreateTicketPurchase(fundTx, 40000)
+		if err != nil {
+			t.Fatalf("unable to create ticket purchase: %v", err)
+		}
+		tickets[i] = ticket
+		ticketHashes[i] = ticket.MsgTx().TxHash()
+	}
+	harness.chain.bestState.Height = harness.chainParams.StakeEnabledHeight + 1
+	for i, ticket := range tickets {
+		harness.AddFakeUTXO(ticket, harness.chain.bestState.Height, uint32(i+1),
+			harness.chain.isTreasuryAgendaActive)
+	}
+
+	// The tip is at stake validation height and every vote on it disapproves
+	// its regular tree.
+	tipHeight := harness.chainParams.StakeValidationHeight
+	harness.chain.bestState.Height = tipHeight
+	harness.chain.bestState.NextWinningTickets = ticketHashes
+	disapprove := func(tx *wire.MsgTx) {
+		script, err := newVoteScript(stake.VoteBits{Bits: 0xfe})
+		if err != nil {
+			t.Fatalf("unable to create vote script: %v", err)
+		}
+		tx.TxOut[1].PkScript = script
+	}
+	for _, ticket := range tickets {
+		vote, err := harness.CreateVote(ticket, disapprove)
+		if err != nil {
+			t.Fatalf("unable to create vote: %v", err)
+		}
+		if _, err := harness.AddTransactionToTxSource(vote); err != nil {
+			t.Fatalf("unable to add vote to the tx source: %v", err)
+		}
+	}
+	if !harness.txSource.IsRegTxTreeKnownDisapproved(&harness.chain.bestState.Hash) {
+		t.Fatal("tip regular tree is not known disapproved")
+	}
+
+	// Tx A was confirmed in the regular tree of the disapproved tip.  With that
+	// tree disconnected, the chain view still holds A's outputs, but as spent
+	// entries carrying the tip height and A's index in the tip.
+	txA, err := harness.CreateSignedTx([]spendableOutput{
+		txOutToSpendableOut(baseTx, numVotes, wire.TxTreeRegular)}, 1,
+		applyTxFee(5000))
+	if err != nil {
+		t.Fatalf("unable to create tx A: %v", err)
+	}
+	harness.AddFakeUTXO(txA, tipHeight, 7, harness.chain.isTreasuryAgendaActive)
+	outA := wire.OutPoint{Hash: *txA.Hash(), Index: 0, Tree: wire.TxTreeRegular}
+	harness.chain.utxos.LookupEntry(outA).Spend()
+
+	// A is back in the mempool and B spends it.
+	txB, err := harness.CreateSignedTx([]spendableOutput{
+		txOutToSpendableOut(txA, 0, wire.TxTreeRegular)}, 1, applyTxFee(5000))
+	if err != nil {
+		t.Fatalf("unable to create tx B: %v", err)
+	}
+	for _, tx := range []*dcrutil.Tx{txA, txB} {
+		if _, err := harness.AddTransactionToTxSource(tx); err != nil {
+			t.Fatalf("unable to add tx to the tx source: %v", err)
+		}
+	}
+
+	blockTemplate, err := harness.generator.NewBlockTemplate(address)
+	if err != nil {
+		t.Fatalf("unexpected err generating block template: %v", err)
+	}
+	block := blockTemplate.Block
+	if block.Header.VoteBits&dcrutil.BlockValid != 0 {
+		t.Fatal("template approves the disapproved tip")
+	}
+	idxA, idxB := -1, -1
+	for i, tx := range block.Transactions {
+		switch tx.TxHash() {
+		case *txA.Hash():
+			idxA = i
+		case *txB.Hash():
+			idxB = i
+		}
+	}
+	if idxA == -1 || idxB == -1 {
+		t.Fatalf("template is missing A or B (A at %d, B at %d)", idxA, idxB)
+	}
+
+	// B spends an output created earlier in the same block, so its fraud proof
+	// must name the new block's height and A's index in it.
+	txIn := block.Transactions[idxB].TxIn[0]
+	if want := uint32(tipHeight + 1); txIn.BlockHeight != want ||
+		txIn.BlockIndex != uint32(idxA) {
+		t.Fatalf("B fraud proof: got height %d index %d, want height %d "+
+			"index %d", txIn.BlockHeight, txIn.BlockIndex, want, idxA)
+	}
+}
+
+// TestMaybeInsertStakeTxSpentInput ensures a ticket whose input is an output
+// of a known-disapproved tip's regular tree, which the view reports as a spent
+// entry, is not inserted into the stake tree.
+func TestMaybeInsertStakeTxSpentInput(t *testing.T) {
+	t.Parallel()
+
+	harness, spendableOuts, err := newMiningHarness(chaincfg.MainNetParams())
+	if err != nil {
+		t.Fatalf("error creating mining harness: %v", err)
+	}
+	fundTx, err := harness.CreateSignedTx(spendableOuts, 1)
+	if err != nil {
+		t.Fatalf("unable to create transaction: %v", err)
+	}
+	harness.AddFakeUTXO(fundTx, harness.chain.bestState.Height, 1,
+		harness.chain.isTreasuryAgendaActive)
+	ticket, err := harness.CreateTicketPurchase(fundTx, 40000)
+	if err != nil {
+		t.Fatalf("unable to create ticket purchase: %v", err)
+	}
+
+	gen := harness.generator
+	if !gen.maybeInsertStakeTx(dcrutil.NewTxDeepTxIns(ticket), false, false) {
+		t.Fatal("ticket with an unspent input was not inserted")
+	}
+	outpoint := ticket.MsgTx().TxIn[0].PreviousOutPoint
+	harness.chain.utxos.LookupEntry(outpoint).Spend()
+	if gen.maybeInsertStakeTx(dcrutil.NewTxDeepTxIns(ticket), false, false) {
+		t.Fatal("ticket with a spent input was inserted")
 	}
 }
 
