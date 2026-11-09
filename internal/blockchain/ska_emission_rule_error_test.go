@@ -71,7 +71,7 @@ func newSKAEmissionRuleHarness(t *testing.T, emitOffset, window int64) (*chainge
 		mutate ...func(*wire.MsgTx, *chaincfg.SKAEmissionAuth)) *wire.MsgTx {
 
 		tx := createTestEmissionTx(t, params.SKACoins[1].EmissionAddresses,
-			[]*big.Int{amount}, 1, params)
+			params.SKACoins[1].EmissionAmounts, 1, params)
 		auth := &chaincfg.SKAEmissionAuth{
 			EmissionKey: priv.PubKey(),
 			CoinType:    1,

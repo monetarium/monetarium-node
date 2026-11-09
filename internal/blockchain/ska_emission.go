@@ -818,8 +818,16 @@ func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
 			// to avoid double-updates during validation phases.
 
 			// Track which coin types are being emitted and check for previous emissions
+			txCoinTypes := make(map[cointype.CoinType]bool)
 			for _, txOut := range msgTx.TxOut {
 				coinType := txOut.CoinType
+
+				// A coin with several emission addresses has one output per
+				// address in a single tx: the per-block rule counts txs.
+				if txCoinTypes[coinType] {
+					continue
+				}
+				txCoinTypes[coinType] = true
 
 				// Check for multiple emission transactions in the same block
 				if emissionTxCoinTypes[coinType] {
