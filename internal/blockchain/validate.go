@@ -2181,6 +2181,23 @@ func (b *BlockChain) checkBlockContext(block *dcrutil.Block, prevNode *blockNode
 				return ruleError(ErrStakeFees, str)
 			}
 
+			// Every SSFee marker must encode the height of this block, which
+			// makes the hash of a null-input SSFee unique to its height.  The
+			// duplicate hash check is off, so a repeated hash would replace
+			// the unspent payout of the earlier SSFee in the utxo set.
+			for outIdx, out := range stx.TxOut {
+				if !stake.IsSSFeeMarkerScript(out.PkScript) {
+					continue
+				}
+				markerHeight := binary.LittleEndian.Uint32(out.PkScript[4:8])
+				if int64(markerHeight) != blockHeight {
+					str := fmt.Sprintf("SSFee transaction at index %d output "+
+						"%d has marker height %d, block height is %d", txIdx,
+						outIdx, markerHeight, blockHeight)
+					return ruleError(ErrSSFeeMarkerHeight, str)
+				}
+			}
+
 			totalSSFee++
 			ssFeeTxns = append(ssFeeTxns, stx)
 			// SSFee transactions will be validated during fee distribution checks
