@@ -192,6 +192,11 @@ type BlockChain struct {
 	// tracking the total amount burned per coin type.
 	skaBurnState *SKABurnState
 
+	// skaAncestryMtx protects skaAncestry, which memoizes per block and SKA
+	// coin type whether the coin type is emitted in the block's ancestors.
+	skaAncestryMtx sync.Mutex
+	skaAncestry    map[skaAncestryKey]bool
+
 	// processLock protects concurrent access to overall chain processing
 	// independent from the chain lock which is periodically released to
 	// send notifications.
@@ -724,6 +729,15 @@ func (b *BlockChain) connectBlock(node *blockNode, block, parent *dcrutil.Block,
 			return err
 		}
 
+		// Undo the SKA emissions and burns of the parent's regular tree when
+		// the block disapproves it.
+		if !headerApprovesParent(&block.MsgBlock().Header) {
+			err = b.updateDisapprovedSKAState(dbTx, parent, node.height-1, false)
+			if err != nil {
+				return err
+			}
+		}
+
 		// Update SKA emission state for any emissions in this block.
 		// This must be done atomically with the block connection to ensure
 		// consistency in case of crashes or interruptions.
@@ -848,6 +862,39 @@ func (b *BlockChain) connectBlock(node *blockNode, block, parent *dcrutil.Block,
 	return nil
 }
 
+// updateDisapprovedSKAState removes the SKA emissions and burns in the regular
+// tree of the passed block at the given height from the SKA emission and burn
+// state when the block becomes disapproved, and adds them back when restore is
+// set because it is no longer disapproved.  Emissions are left untouched when
+// disapprovedSKAEmissionCounts is set.
+func (b *BlockChain) updateDisapprovedSKAState(dbTx database.Tx, block *dcrutil.Block, height int64, restore bool) error {
+	// A disapproval undoes only the regular tree, so read the emissions and
+	// burns from a copy of the block without its stake tree.
+	msgBlock := block.MsgBlock()
+	block = dcrutil.NewBlock(&wire.MsgBlock{
+		Header:       msgBlock.Header,
+		Transactions: msgBlock.Transactions,
+	})
+	if b.skaEmissionState != nil && !disapprovedSKAEmissionCounts {
+		emissions := extractSKAEmissionsFromBlock(block, height)
+		update := b.skaEmissionState.DisconnectSKAEmissionsTx
+		if restore {
+			update = b.skaEmissionState.ConnectSKAEmissionsTx
+		}
+		if err := update(dbTx, emissions); err != nil {
+			return err
+		}
+	}
+	if b.skaBurnState != nil {
+		burns := extractSKABurnsFromBlock(block, height, b.chainParams)
+		if restore {
+			return b.skaBurnState.ConnectSKABurnsTx(dbTx, burns)
+		}
+		return b.skaBurnState.DisconnectSKABurnsTx(dbTx, burns)
+	}
+	return nil
+}
+
 // disconnectBlock handles disconnecting the passed node/block from the end of
 // the main (best) chain.
 //
@@ -948,6 +995,15 @@ func (b *BlockChain) disconnectBlock(node *blockNode, block, parent *dcrutil.Blo
 				if err != nil {
 					return err
 				}
+			}
+		}
+
+		// Reapply the SKA emissions and burns of the parent's regular tree
+		// when the disconnected block disapproved it.
+		if !headerApprovesParent(&block.MsgBlock().Header) {
+			err = b.updateDisapprovedSKAState(dbTx, parent, node.height-1, true)
+			if err != nil {
+				return err
 			}
 		}
 

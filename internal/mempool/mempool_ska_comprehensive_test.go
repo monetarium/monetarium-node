@@ -5,13 +5,19 @@
 package mempool
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
 	"github.com/monetarium/monetarium-node/cointype"
+	"github.com/monetarium/monetarium-node/dcrec/secp256k1"
+	"github.com/monetarium/monetarium-node/dcrec/secp256k1/ecdsa"
 	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/internal/blockchain"
 	"github.com/monetarium/monetarium-node/internal/mining"
@@ -413,5 +419,67 @@ func TestRejectInputCoinTypeMismatch(t *testing.T) {
 	if !errors.Is(err, blockchain.ErrInputCoinTypeMismatch) {
 		t.Fatalf("got error %v, want %v", err,
 			blockchain.ErrInputCoinTypeMismatch)
+	}
+}
+
+// TestSKAEmissionNonce ensures the mempool rejects an SKA emission that is
+// signed with the configured key but with a nonce other than 1, the only nonce
+// a block accepts.
+func TestSKAEmissionNonce(t *testing.T) {
+	params := chaincfg.SimNetParams()
+	priv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatalf("unable to generate emission key: %v", err)
+	}
+	config := params.SKACoins[1]
+	config.EmissionKey = priv.PubKey()
+	harness, _, err := newPoolHarness(params)
+	if err != nil {
+		t.Fatalf("unable to create test pool: %v", err)
+	}
+	height := int64(config.EmissionHeight) + 1
+	harness.chain.SetHeight(height - 1)
+
+	// The signature covers the transaction prefix, which does not include
+	// the signature script, so the emission is built once to sign its
+	// prefix and again with the signature.
+	auth := &chaincfg.SKAEmissionAuth{
+		EmissionKey: priv.PubKey(),
+		Signature:   []byte{0},
+		Nonce:       2,
+		CoinType:    1,
+		Amount:      config.EmissionAmounts[0],
+		Height:      height,
+	}
+	build := func() *wire.MsgTx {
+		t.Helper()
+		tx, err := blockchain.CreateAuthorizedSKAEmissionTransaction(auth,
+			config.EmissionAddresses, config.EmissionAmounts, params)
+		if err != nil {
+			t.Fatalf("unable to create emission: %v", err)
+		}
+		return tx
+	}
+	prefix, err := build().BytesPrefix()
+	if err != nil {
+		t.Fatalf("unable to serialize emission prefix: %v", err)
+	}
+	txHash := sha256.Sum256(prefix)
+	var msg bytes.Buffer
+	msg.WriteString("SKA-EMIT-V2")
+	binary.Write(&msg, binary.LittleEndian, uint32(params.Net))
+	msg.WriteByte(byte(auth.CoinType))
+	binary.Write(&msg, binary.LittleEndian, auth.Nonce)
+	binary.Write(&msg, binary.LittleEndian, uint64(auth.Height))
+	msg.Write(txHash[:])
+	msgHash := sha256.Sum256(msg.Bytes())
+	auth.Signature = ecdsa.Sign(priv, msgHash[:]).Serialize()
+
+	_, err = harness.txPool.ProcessTransaction(dcrutil.NewTx(build()), false,
+		true, 0)
+	var rErr RuleError
+	if !errors.As(err, &rErr) ||
+		!strings.Contains(err.Error(), "invalid nonce: expected 1, got 2") {
+		t.Fatalf("emission with nonce 2 not rejected for its nonce: %v", err)
 	}
 }

@@ -904,3 +904,73 @@ func TestDisapprovalSKAZeroConf(t *testing.T) {
 	t.Run("utxo cache flush enabled", func(t *testing.T) { run(t, true) })
 	t.Run("utxo cache flush disabled", func(t *testing.T) { run(t, false) })
 }
+
+// TestDisapprovedSKABurnState ensures the SKA burn state drops the burns in the
+// regular tree of a block that the next block disapproves, and only those, and
+// adds them back when the disapproving block is disconnected.  The block's
+// miner SSFee also pays to a burn script, so its stake tree holds a burn that
+// the disapproval leaves in place.
+func TestDisapprovedSKABurnState(t *testing.T) {
+	h := newSKADisconnectHarness(t)
+
+	burnScript, err := h.Params().CreateSKABurnScript(1)
+	if err != nil {
+		t.Fatalf("failed to create burn script: %v", err)
+	}
+	burnTx := h.createSKASpendTx()
+	burnTx.TxOut[0].Version = 0
+	burnTx.TxOut[0].PkScript = burnScript
+	burned := new(big.Int).Set(burnTx.TxOut[0].SKAValue)
+	burnedAmount := func() *big.Int {
+		if got := h.chain.GetSKABurnedAmount(1); got != nil {
+			return got
+		}
+		return new(big.Int) // nothing burned
+	}
+	expectBurned := func(want *big.Int) {
+		t.Helper()
+		if got := burnedAmount(); got.Cmp(want) != 0 {
+			t.Fatalf("SKA1 burned amount: got %v, want %v", got, want)
+		}
+	}
+
+	//   ... -> bskamat# -> bburn -> bdis (disapproves bburn)
+	//                           \-> bok0 -> bok1
+	//
+	// bburn: burnTx in the regular tree, and a miner SSFee paying to a burn
+	// script in the stake tree, which may or may not count as a burn.
+	outs := h.OldestCoinbaseOuts()
+	h.NextBlock("bburn", nil, outs[1:], func(b *wire.MsgBlock) {
+		addSKASpendTx(b, burnTx)
+		minerSSFee := b.STransactions[len(b.STransactions)-1]
+		minerSSFee.AddTxOut(&wire.TxOut{
+			SKAValue: big.NewInt(1),
+			CoinType: 1,
+			PkScript: burnScript,
+		})
+	})
+	h.AcceptTipBlock()
+	total := burnedAmount()
+	stakeBurned := new(big.Int).Sub(total, burned)
+	if stakeBurned.Sign() < 0 {
+		t.Fatalf("SKA1 burned amount %v leaves out the regular tree burn %v",
+			total, burned)
+	}
+
+	h.NextBlock("bdis", nil, nil, func(b *wire.MsgBlock) {
+		b.Header.VoteBits &^= 0x0001
+		h.ReplaceVoteBits(0x0000)(b)
+	})
+	h.AssertTipDisapprovesPrevious()
+	h.AcceptTipBlock()
+	expectBurned(stakeBurned)
+
+	// Reorganizing to a branch that approves bburn disconnects bdis, which
+	// adds the burn back.
+	h.SetTip("bburn")
+	h.NextBlock("bok0", nil, nil)
+	h.AcceptedToSideChainWithExpectedTip("bdis")
+	h.NextBlock("bok1", nil, nil)
+	h.AcceptTipBlock()
+	expectBurned(total)
+}

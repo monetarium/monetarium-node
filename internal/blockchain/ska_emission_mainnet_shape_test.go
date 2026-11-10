@@ -91,9 +91,8 @@ func testSKA1MainnetAcceptCanonicalShape(t *testing.T) {
 	blockHeight := int64(cfg.EmissionHeight)
 
 	tx := signedSKA1EmissionTx(t, params, priv, addresses, amounts, blockHeight)
-	chain := createMockChain(t, params)
 
-	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, chain, params); err != nil {
+	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, params); err != nil {
 		t.Fatalf("canonical SKA1 emission rejected: %v", err)
 	}
 }
@@ -110,9 +109,8 @@ func testSKA1MainnetAcceptAtWindowEnd(t *testing.T) {
 	blockHeight := int64(cfg.EmissionHeight) + int64(cfg.EmissionWindow)
 
 	tx := signedSKA1EmissionTx(t, params, priv, addresses, amounts, blockHeight)
-	chain := createMockChain(t, params)
 
-	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, chain, params); err != nil {
+	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, params); err != nil {
 		t.Fatalf("SKA1 emission at window end (height %d) rejected: %v", blockHeight, err)
 	}
 }
@@ -132,9 +130,8 @@ func testSKA1MainnetRejectExtraOutput(t *testing.T) {
 	blockHeight := int64(cfg.EmissionHeight)
 
 	tx := signedSKA1EmissionTx(t, params, priv, addresses, amounts, blockHeight)
-	chain := createMockChain(t, params)
 
-	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, chain, params); err == nil {
+	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, params); err == nil {
 		t.Fatalf("extra-output emission accepted; expected rejection")
 	}
 }
@@ -165,9 +162,8 @@ func testSKA1MainnetRejectWrongAddress(t *testing.T) {
 	blockHeight := int64(cfg.EmissionHeight)
 
 	tx := signedSKA1EmissionTx(t, params, priv, addresses, amounts, blockHeight)
-	chain := createMockChain(t, params)
 
-	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, chain, params); err == nil {
+	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, params); err == nil {
 		t.Fatalf("wrong-address emission accepted; expected rejection")
 	}
 }
@@ -185,9 +181,8 @@ func testSKA1MainnetRejectWrongAmount(t *testing.T) {
 	blockHeight := int64(cfg.EmissionHeight)
 
 	tx := signedSKA1EmissionTx(t, params, priv, addresses, amounts, blockHeight)
-	chain := createMockChain(t, params)
 
-	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, chain, params); err == nil {
+	if err := ValidateAuthorizedSKAEmissionTransaction(tx, blockHeight, params); err == nil {
 		t.Fatalf("wrong-amount emission accepted; expected rejection")
 	}
 }

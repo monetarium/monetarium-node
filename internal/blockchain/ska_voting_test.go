@@ -194,12 +194,9 @@ func TestSKA2EmissionTransactionValidation(t *testing.T) {
 	}
 	tx.TxIn[0].SignatureScript = authScript
 
-	// Create blockchain for testing (vote not active)
-	chain := newFakeChain(params)
-
 	// Transaction validation should succeed (mempool accepts before vote)
 	// Vote check happens at block validation level in CheckSKAEmissionInBlock
-	err = ValidateAuthorizedSKAEmissionTransaction(tx, emissionHeight, chain, params)
+	err = ValidateAuthorizedSKAEmissionTransaction(tx, emissionHeight, params)
 	if err != nil {
 		t.Errorf("Transaction validation should succeed (vote check at block level), got: %v", err)
 	}
@@ -290,11 +287,8 @@ func TestSKA1EmissionWithoutVote(t *testing.T) {
 	}
 	tx.TxIn[0].SignatureScript = authScript
 
-	// Create blockchain for testing
-	chain := newFakeChain(params)
-
 	// Attempt emission - should succeed because SKA1 doesn't require voting
-	err = ValidateAuthorizedSKAEmissionTransaction(tx, emissionHeight, chain, params)
+	err = ValidateAuthorizedSKAEmissionTransaction(tx, emissionHeight, params)
 	if err != nil {
 		t.Errorf("SKA1 emission should succeed without vote, but got error: %v", err)
 	}

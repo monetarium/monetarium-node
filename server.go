@@ -4352,7 +4352,6 @@ func newServer(ctx context.Context, profiler *profileServer,
 		},
 		// Add SKA emission state checks for mempool protection
 		HasSKAEmissionOccurred: s.chain.HasSKAEmissionOccurred,
-		GetSKAEmissionNonce:    s.chain.GetSKAEmissionNonce,
 		HasVotePassedAtHeight: func(voteID string, height int64) bool {
 			return s.chain.HasVotePassedAtHeight(voteID, height)
 		},
