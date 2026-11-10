@@ -2124,6 +2124,10 @@ mempoolLoop:
 	// release should fix it. TODO
 	blockSigOps := int64(0)
 	totalFees := wire.NewFeesByType()
+	// distributedFees are the fees SSFee transactions distribute: those of
+	// every transaction except votes, treasurybases, treasury spends and SSFee
+	// transactions, as in blockchain checkTransactionsAndConnect.
+	distributedFees := wire.NewFeesByType()
 
 	numSStx := 0
 	numSSGen := 0
@@ -3010,6 +3014,7 @@ nextPriorityQueueItem:
 		// Determine coin type for this transaction and add fees by type
 		coinType := blockalloc.GetTransactionCoinType(tx)
 		totalFees.AddBig(coinType, fee)
+		distributedFees.AddBig(coinType, fee)
 		txFees = append(txFees, fee)
 
 		tsos, ok := txSigOpCountsMap[*tx.Hash()]
@@ -3030,6 +3035,12 @@ nextPriorityQueueItem:
 		// Determine coin type for this transaction and add fees by type
 		coinType := blockalloc.GetTransactionCoinType(tx)
 		totalFees.AddBig(coinType, fee)
+		switch stake.DetermineTxType(tx.MsgTx()) {
+		case stake.TxTypeSSGen, stake.TxTypeTreasuryBase, stake.TxTypeTSpend,
+			stake.TxTypeSSFee:
+		default:
+			distributedFees.AddBig(coinType, fee)
+		}
 		txFees = append(txFees, fee)
 
 		tsos, ok := txSigOpCountsMap[*tx.Hash()]
@@ -3055,27 +3066,33 @@ nextPriorityQueueItem:
 		// unclaimed VAR share is burned. SKA fees are distributed in full.
 		bigVoters := new(big.Int).SetInt64(int64(voters))
 		bigTickets := new(big.Int).SetInt64(int64(g.cfg.ChainParams.TicketsPerBlock))
-		for coinType, fee := range totalFees {
-			if fee == nil || fee.Sign() <= 0 {
-				continue
+		for _, fees := range []wire.FeesByType{totalFees, distributedFees} {
+			for coinType, fee := range fees {
+				if fee == nil || fee.Sign() <= 0 {
+					continue
+				}
+				if coinType.IsSKA() {
+					continue
+				}
+				scaledBig := new(big.Int).Mul(fee, bigVoters)
+				scaledBig.Div(scaledBig, bigTickets)
+				fees[coinType] = scaledBig
 			}
-			if coinType.IsSKA() {
-				continue
-			}
-			scaledBig := new(big.Int).Mul(fee, bigVoters)
-			scaledBig.Div(scaledBig, bigTickets)
-			totalFees[coinType] = scaledBig
 		}
 
 		// Get subsidy proportions for fee splitting
 		work, stake, _, _ := standalone.GetSubsidyProportions(subsidySplitVariant)
 
-		// Calculate fee split between miners and stakers
-		minerFees, stakerFees := wire.CalcFeeSplitByCoinType(totalFees, work, stake)
+		// Calculate fee split between miners and stakers.  The coinbase may
+		// claim the miner share of every fee, while SSFee transactions pay
+		// only the shares of the distributed fees.
+		coinbaseFees, _ := wire.CalcFeeSplitByCoinType(totalFees, work, stake)
+		minerFees, stakerFees := wire.CalcFeeSplitByCoinType(distributedFees,
+			work, stake)
 
 		// Capture miner's VAR fee immediately to ensure it's not lost
 		// This value will be added to coinbase output later
-		minerVARFeeForCoinbase = minerFees.Get(cointype.CoinTypeVAR)
+		minerVARFeeForCoinbase = coinbaseFees.Get(cointype.CoinTypeVAR)
 		if minerVARFeeForCoinbase > 0 {
 			log.Debugf("Block %d: miner VAR fee share = %d atoms", nextBlockHeight, minerVARFeeForCoinbase)
 		}
