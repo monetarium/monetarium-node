@@ -5,14 +5,19 @@
 package blockchain
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"math/big"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/monetarium/monetarium-node/blockchain/chaingen"
+	"github.com/monetarium/monetarium-node/blockchain/standalone"
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/wire"
 )
 
@@ -222,6 +227,7 @@ func genSharedProcessTestBlocks(t *testing.T) *chaingen.Generator {
 	// Create a new database and chain instance needed to create the generator
 	// populated with the desired blocks.
 	params := chaincfg.RegNetParams()
+	forceDeploymentResult(t, params, chaincfg.VoteIDHeaderCommitments, "no")
 	g := newChaingenHarness(t, params)
 
 	// Shorter versions of useful params for convenience.
@@ -2053,4 +2059,341 @@ func TestAssumeValid(t *testing.T) {
 		t.Fatal("expected isAssumeValidAncestor to return false when the " +
 			"assumed valid node is nil")
 	}
+}
+
+// TestBlockDataCommitment ensures block data that does not match the
+// commitments in a known valid header is rejected without marking the header
+// invalid, so the real data is accepted afterwards, while data that does match
+// its header and violates a consensus rule still marks the header invalid.
+//
+// The header commitments agenda is not forced on the regression network, so it
+// is exercised both as is, where the merkle root variant can't be determined
+// before the full context is available, and with the agenda forced to "no",
+// where it can.
+func TestBlockDataCommitment(t *testing.T) {
+	tests := []struct {
+		name       string
+		forced     bool // whether the header commitments agenda is forced
+		wantMarked bool // whether a matching invalid body marks its header
+	}{
+		{name: "agenda voted", forced: false, wantMarked: false},
+		{name: "agenda forced", forced: true, wantMarked: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			params := chaincfg.RegNetParams()
+			if test.forced {
+				forceDeploymentResult(t, params,
+					chaincfg.VoteIDHeaderCommitments, "no")
+			}
+			g := newChaingenHarness(t, params)
+			g.AdvanceToStakeValidationHeight()
+			outs := g.OldestCoinbaseOuts()
+
+			// Announce a valid header with three regular transactions, then
+			// serve bodies for it that do not match: one with an output
+			// value that fails transaction sanity, and one that repeats the
+			// last transaction, which keeps the merkle root.  The real data
+			// must be accepted afterwards.
+			//
+			//   ... -> bgood
+			g.NextBlock("bgood", &outs[0], outs[1:], func(b *wire.MsgBlock) {
+				spend := chaingen.MakeSpendableOut(b, 1, 0)
+				b.AddTransaction(g.CreateSpendTx(&spend, 1000))
+			})
+			g.AcceptHeader("bgood")
+			bgood := g.BlockByName("bgood")
+			origValue := bgood.Transactions[1].TxOut[0].Value
+			bgood.Transactions[1].TxOut[0].Value = -1
+			g.RejectBlock("bgood", ErrBadMerkleRoot)
+			bgood.Transactions[1].TxOut[0].Value = origValue
+			stakeTx := bgood.STransactions[len(bgood.STransactions)-1]
+			origStakeValue := stakeTx.TxOut[0].Value
+			stakeTx.TxOut[0].Value = -1
+			g.RejectBlock("bgood", ErrBadMerkleRoot)
+			stakeTx.TxOut[0].Value = origStakeValue
+
+			origTxns := bgood.Transactions
+			bgood.Transactions = append(origTxns[:len(origTxns):len(origTxns)],
+				origTxns[len(origTxns)-1])
+			if err := checkMerkleRoots(bgood, mrvOriginal); err != nil {
+				t.Fatalf("repeated transaction changed the merkle root: %v", err)
+			}
+			g.RejectBlock("bgood", ErrWrongBlockSize)
+			bgood.Transactions = origTxns
+
+			// A failure to store the real data is not a rule violation, so
+			// it does not mark the header invalid either.
+			db := g.chain.db
+			g.chain.db = &failUpdateDB{DB: db, fail: func() bool { return true }}
+			_, err := g.chain.ProcessBlock(dcrutil.NewBlock(bgood))
+			g.chain.db = db
+			if !errors.Is(err, errForcedUpdate) {
+				t.Fatalf("block bgood with a failing database: got %v, want %v",
+					err, errForcedUpdate)
+			}
+			g.AcceptBlock("bgood")
+
+			// Announce valid headers whose committed bodies violate a
+			// sanity rule and a positional rule.  The headers are marked
+			// invalid when the data commitment is proven.
+			//
+			//   ... -> bgood -> bbad
+			//               \-> bexpired
+			outs = g.OldestCoinbaseOuts()
+			g.NextBlock("bbad", &outs[0], outs[1:], func(b *wire.MsgBlock) {
+				b.Transactions[1].TxOut[0].Value = -1
+			})
+			g.SetTip("bgood")
+			g.NextBlock("bexpired", &outs[0], outs[1:], func(b *wire.MsgBlock) {
+				b.Transactions[1].Expiry = b.Header.Height
+			})
+			for _, bad := range []struct {
+				name string
+				kind ErrorKind
+			}{{"bbad", ErrBadTxOutValue}, {"bexpired", ErrExpiredTx}} {
+				g.AcceptHeader(bad.name)
+				g.RejectBlock(bad.name, bad.kind)
+				if test.wantMarked {
+					g.RejectHeader(bad.name, ErrKnownInvalidBlock)
+					g.RejectBlock(bad.name, ErrKnownInvalidBlock)
+				} else {
+					g.AcceptHeader(bad.name)
+					g.RejectBlock(bad.name, bad.kind)
+				}
+			}
+			g.ExpectTip("bgood")
+
+			// A block whose header fails a context-free header check is
+			// rejected before its header is added to the index.
+			//
+			//   ... -> bgood -> bfuture
+			g.SetTip("bgood")
+			g.NextBlock("bfuture", &outs[0], outs[1:], func(b *wire.MsgBlock) {
+				b.Header.Timestamp = time.Now().Add(3 * time.Hour).Truncate(time.Second)
+			})
+			g.RejectBlock("bfuture", ErrTimeTooNew)
+			if hash := g.BlockByName("bfuture").BlockHash(); g.chain.index.LookupNode(&hash) != nil {
+				t.Fatal("header of block bfuture was added to the index")
+			}
+
+			// A block over the maximum block payload whose header commits
+			// to it is rejected before its data is hashed, so it is not
+			// marked invalid either.
+			//
+			//   ... -> bgood -> bbig
+			g.SetTip("bgood")
+			g.NextBlock("bbig", &outs[0], outs[1:], func(b *wire.MsgBlock) {
+				b.Transactions[1].TxOut[0].PkScript = make([]byte,
+					wire.MaxBlockPayload)
+			})
+			g.AcceptHeader("bbig")
+			g.RejectBlock("bbig", ErrBlockTooBig)
+			g.AcceptHeader("bbig")
+			g.ExpectTip("bgood")
+		})
+	}
+}
+
+// TestBlockDataCommitmentVariant ensures that, when the header commitments
+// agenda state can't be determined before the full context is available, a
+// header that commits to its data with the merkle root variant of the wrong
+// agenda state is rejected by the contextual checks, before any other
+// contextual check, without being marked invalid.  It also ensures blocks are
+// then fully validated in bulk import mode and below an assumed valid block,
+// since the checks skipped there rely on a proven data commitment.
+func TestBlockDataCommitmentVariant(t *testing.T) {
+	for _, mode := range []string{"none", "bulk import", "assume valid"} {
+		t.Run(mode, func(t *testing.T) {
+			params := cloneParams(chaincfg.RegNetParams())
+
+			// One block per day makes the two weeks an assumed valid block
+			// must be behind the best header a short chain of headers.
+			params.TargetTimePerBlock = time.Hour * 24
+			g := newChaingenHarness(t, params)
+			g.AdvanceToStakeValidationHeight()
+			g.chain.EnableBulkImportMode(mode == "bulk import")
+
+			// Serve a body that keeps its size and the transaction sanity
+			// rules but does not match the header.  It must be rejected and
+			// the real data accepted afterwards.
+			//
+			//   ... -> bgood
+			outs := g.OldestCoinbaseOuts()
+			g.NextBlock("bgood", &outs[0], outs[1:])
+			bgood := g.BlockByName("bgood")
+			bgood.Transactions[1].TxOut[0].PkScript[0] ^= 0x01
+			g.RejectBlock("bgood", ErrBadMerkleRoot)
+			bgood.Transactions[1].TxOut[0].PkScript[0] ^= 0x01
+			g.AcceptBlock("bgood")
+
+			// assumeValidAbove makes the named block an ancestor of the
+			// assumed valid block by adding two weeks of headers, plus the
+			// given extra ones, on top of it.
+			//
+			//   ... -> blockName -> <prefix>0 -> ... -> <prefix>#
+			assumeValidAbove := func(blockName, prefix string, extra int64) {
+				t.Helper()
+				g.AcceptHeader(blockName)
+				numHeaders := int64(time.Hour*24*14/params.TargetTimePerBlock) + extra
+				for i := int64(0); i <= numHeaders; i++ {
+					outs := g.OldestCoinbaseOuts()
+					name := fmt.Sprintf("%s%d", prefix, i)
+					g.NextBlock(name, nil, outs[1:])
+					g.SaveTipCoinbaseOuts()
+					g.AcceptHeader(name)
+				}
+				tipHash := g.Tip().BlockHash()
+				g.chain.assumeValidNode = g.chain.index.LookupNode(&tipHash)
+				hash := g.BlockByName(blockName).BlockHash()
+				node := g.chain.index.LookupNode(&hash)
+				if !g.chain.isAssumeValidAncestor(node) {
+					t.Fatalf("block %s is not an ancestor of the assumed "+
+						"valid block", blockName)
+				}
+			}
+
+			// A block with an expired transaction, which is only checked
+			// when blocks are not added with the fast add flag, is rejected.
+			//
+			//   ... -> bgood -> bexpired
+			outs = g.OldestCoinbaseOuts()
+			g.NextBlock("bexpired", &outs[0], outs[1:], func(b *wire.MsgBlock) {
+				b.Transactions[1].Expiry = b.Header.Height
+			})
+			if mode == "assume valid" {
+				assumeValidAbove("bexpired", "bave", 0)
+			}
+			g.RejectBlock("bexpired", ErrExpiredTx)
+			g.SetTip("bgood")
+
+			// Create a block that commits to its data with the DCP0005
+			// merkle root while the agenda is not active and that also
+			// violates a contextual rule checked before the merkle roots
+			// were.
+			//
+			//   ... -> bgood -> bvariant
+			g.NextBlock("bvariant", &outs[0], outs[1:], func(b *wire.MsgBlock) {
+				b.Transactions[0].TxOut[1].PkScript[2] ^= 0xff
+			})
+			bvariant := g.BlockByName("bvariant")
+			oldHash := bvariant.BlockHash()
+			bvariant.Header.MerkleRoot = standalone.CalcCombinedTxTreeMerkleRoot(
+				bvariant.Transactions, bvariant.STransactions)
+			for !g.IsSolved(&bvariant.Header) {
+				bvariant.Header.Nonce++
+			}
+			g.UpdateBlockState("bvariant", oldHash, "bvariant", bvariant)
+
+			// The headers on top of it outnumber those on top of bexpired,
+			// so they lead to the best header.
+			if mode == "assume valid" {
+				assumeValidAbove("bvariant", "bavv", 2)
+			}
+
+			// Either merkle root variant is accepted before the agenda state
+			// is known, so the data is stored before the contextual check
+			// rejects it, and the block is then known.
+			g.RejectBlock("bvariant", ErrBadMerkleRoot)
+			g.RejectBlock("bvariant", ErrDuplicateBlock)
+			g.AcceptHeader("bvariant")
+			g.ExpectTip("bgood")
+		})
+	}
+}
+
+// TestBlockDataCommitmentForcedActive ensures block data is checked against the
+// DCP0005 merkle root when the chain parameters force the header commitments
+// agenda active, as they do on the main, test and simulation networks.  Data
+// that does not match a known valid header is rejected without marking the
+// header invalid, while data that does match and violates a consensus rule
+// marks it.
+func TestBlockDataCommitmentForcedActive(t *testing.T) {
+	params := chaincfg.RegNetParams()
+	forceDeploymentResult(t, params, chaincfg.VoteIDHeaderCommitments, "yes")
+	g := newChaingenHarness(t, params)
+
+	// commitDCP0005 makes the named block commit to its data with the DCP0005
+	// merkle root.
+	commitDCP0005 := func(blockName string) {
+		t.Helper()
+		block := g.BlockByName(blockName)
+		oldHash := block.BlockHash()
+		block.Header.MerkleRoot = standalone.CalcCombinedTxTreeMerkleRoot(
+			block.Transactions, block.STransactions)
+		for !g.IsSolved(&block.Header) {
+			block.Header.Nonce++
+		}
+		g.UpdateBlockState(blockName, oldHash, blockName, block)
+	}
+
+	// Announce a valid header, then serve a body for it with an output value
+	// that fails transaction sanity.
+	//
+	//   genesis -> bfb
+	g.CreateBlockOne("bfb", 0)
+	commitDCP0005("bfb")
+	g.AcceptHeader("bfb")
+	bfb := g.BlockByName("bfb")
+	origValue := bfb.Transactions[0].TxOut[0].Value
+	bfb.Transactions[0].TxOut[0].Value = -1
+	g.RejectBlock("bfb", ErrBadMerkleRoot)
+	bfb.Transactions[0].TxOut[0].Value = origValue
+	g.AcceptHeader("bfb")
+
+	// Announce a valid header whose committed body violates the same rule.
+	//
+	//   genesis -> bfbbad
+	g.SetTip("genesis")
+	g.CreateBlockOne("bfbbad", 0, func(b *wire.MsgBlock) {
+		b.Transactions[0].TxOut[0].Value = -1
+	})
+	commitDCP0005("bfbbad")
+	g.AcceptHeader("bfbbad")
+	g.RejectBlock("bfbbad", ErrBadTxOutValue)
+	g.RejectHeader("bfbbad", ErrKnownInvalidBlock)
+}
+
+// TestBlockDataCommitmentSKA ensures SKA block data that does not match the
+// commitments in a known valid header is rejected without marking the header
+// invalid, so the real data is accepted afterwards.  That covers a changed
+// SKA output value and the block as decoded at the protocol version before SKA
+// values were encoded.
+func TestBlockDataCommitmentSKA(t *testing.T) {
+	g, emission := newSKAEmissionRuleHarness(t, 1, 100)
+
+	//   ... -> bsvh -> bemit
+	height := int64(g.Tip().Header.Height) + 1
+	outs := g.OldestCoinbaseOuts()
+	g.NextBlock("bemit", nil, outs[1:], func(b *wire.MsgBlock) {
+		b.AddTransaction(emission(height, 1))
+	})
+	g.AcceptHeader("bemit")
+	bemit := g.BlockByName("bemit")
+	emitOut := bemit.Transactions[len(bemit.Transactions)-1].TxOut[0]
+	if !emitOut.CoinType.IsSKA() {
+		t.Fatalf("emission output has coin type %d", emitOut.CoinType)
+	}
+
+	origValue := emitOut.SKAValue
+	emitOut.SKAValue = new(big.Int).Add(origValue, big.NewInt(1))
+	g.RejectBlock("bemit", ErrBadMerkleRoot)
+	emitOut.SKAValue = origValue
+
+	var buf bytes.Buffer
+	if err := bemit.BtcEncode(&buf, wire.DualCoinVersion); err != nil {
+		t.Fatalf("failed to encode block: %v", err)
+	}
+	var legacy wire.MsgBlock
+	if err := legacy.BtcDecode(&buf, wire.DualCoinVersion); err != nil {
+		t.Fatalf("failed to decode block: %v", err)
+	}
+	_, err := g.chain.ProcessBlock(dcrutil.NewBlock(&legacy))
+	if !errors.Is(err, ErrWrongBlockSize) {
+		t.Fatalf("legacy decoded block: got %v, want %v", err,
+			ErrWrongBlockSize)
+	}
+
+	g.AcceptBlock("bemit")
 }
