@@ -1362,6 +1362,14 @@ func (mp *TxPool) maybeAcceptTransaction(tx *dcrutil.Tx, isNew, allowHighFees,
 	}
 	tx.SetTree(tree)
 
+	// A standalone transaction must not be an SSFee transaction.  SSFee is
+	// built only by the block template and never mined from the pool, and a
+	// null SSFee input refers to no UTXO, which the input checks below assume.
+	if txType == stake.TxTypeSSFee {
+		str := fmt.Sprintf("transaction %v is an individual SSFee", txHash)
+		return nil, txRuleError(ErrSSFee, str)
+	}
+
 	// A standalone transaction must not be a treasurybase transaction.
 	isTreasurybase := isTreasuryEnabled && txType == stake.TxTypeTreasuryBase
 	if isTreasurybase {
@@ -1648,9 +1656,8 @@ func (mp *TxPool) maybeAcceptTransaction(tx *dcrutil.Tx, isNew, allowHighFees,
 	var missingParents []wire.OutPoint
 	var updateFraudProof bool
 	isSKAEmission := wire.IsSKAEmissionTransaction(msgTx)
-	isSSFee := txType == stake.TxTypeSSFee
 	for i, txIn := range msgTx.TxIn {
-		if (i == 0 && isVote) || isTSpend || isSKAEmission || isSSFee {
+		if (i == 0 && isVote) || isTSpend || isSKAEmission {
 			continue
 		}
 
@@ -1711,8 +1718,8 @@ func (mp *TxPool) maybeAcceptTransaction(tx *dcrutil.Tx, isNew, allowHighFees,
 		msgTx = tx.MsgTx()
 
 		for i, txIn := range msgTx.TxIn {
-			// Skip stakebase inputs, treasury spends, SKA emissions, and SSFee.
-			if (i == 0 && isVote) || isTSpend || isSKAEmission || isSSFee {
+			// Skip stakebase inputs, treasury spends, and SKA emissions.
+			if (i == 0 && isVote) || isTSpend || isSKAEmission {
 				continue
 			}
 
