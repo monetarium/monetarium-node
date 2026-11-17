@@ -5,6 +5,8 @@
 package blockalloc
 
 import (
+	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/monetarium/monetarium-node/chaincfg"
@@ -1105,4 +1107,67 @@ func TestVARGetsLeftoverWhenSKAHasMinimalDemand(t *testing.T) {
 	t.Logf("SKA1: final=%d, used=%d (demand=254)", skaAlloc.FinalAllocation, skaAlloc.UsedBytes)
 	t.Logf("Total allocated: %d / 375000 (%.1f%%)",
 		totalAllocated, float64(totalAllocated)/375000*100)
+}
+
+// TestAllocationAcceptsBelowMax checks the property the block template relies
+// on to stay valid: when the bytes of all coin types total at most
+// max - n, n being the number of active SKA types, every coin type's usage is
+// within the FinalAllocation that AllocateBlockSpace computes from that usage,
+// which is the consensus per-coin check.
+//
+// Why it holds: the bases sum to max - r, r = (max - max/10) mod n < n, so the
+// unused base space exceeds the unmet need by at least n - r >= 1 byte.  Every
+// SKA type with need then gets a float share of at least its need plus a
+// positive margin far above float error, so the truncations cannot leave it
+// short; SKA types without need shrink to their usage, and VAR receives all
+// space the SKA types do not use.  At total = max the remainder r and the
+// truncations can reject the usage, which is why the slack is needed.
+func TestAllocationAcceptsBelowMax(t *testing.T) {
+	tests := []struct {
+		name   string
+		params *chaincfg.Params
+		max    uint32
+	}{
+		{"mainnet", chaincfg.MainNetParams(), 393216},
+		{"testnet", chaincfg.TestNet3Params(), 1310720},
+		{"two SKA types", mockChainParams(), 393216},
+		{"three SKA types", mockChainParamsWithThreeSKAs(), 393216},
+		{"three SKA types, default policy max", mockChainParamsWithThreeSKAs(), 375000},
+	}
+	for _, test := range tests {
+		types := test.params.GetActiveSKATypes()
+		slices.Sort(types) // map order, so the seeded sampler repeats
+		limit := test.max - uint32(len(types))
+		coins := append([]cointype.CoinType{cointype.CoinTypeVAR}, types...)
+		allocator := NewBlockSpaceAllocator(test.max, test.params)
+		rng := rand.New(rand.NewSource(1))
+		for i := 0; i < 100000; i++ {
+			// Totals at or just under the limit, split at random with some
+			// coin types left empty.
+			remaining := limit - uint32(rng.Intn(2000))
+			if i%2 == 0 {
+				remaining = limit
+			}
+			used := make(map[cointype.CoinType]uint32)
+			rng.Shuffle(len(coins), func(a, b int) { coins[a], coins[b] = coins[b], coins[a] })
+			for j, ct := range coins {
+				share := remaining
+				if j < len(coins)-1 {
+					share = 0
+					if rng.Intn(4) != 0 {
+						share = uint32(rng.Int63n(int64(remaining) + 1))
+					}
+				}
+				used[ct] = share
+				remaining -= share
+			}
+			result := allocator.AllocateBlockSpace(used)
+			for ct, u := range used {
+				if final := result.GetAllocationForCoinType(ct).FinalAllocation; u > final {
+					t.Fatalf("%s: usage %v: %v uses %d > final allocation %d",
+						test.name, used, ct, u, final)
+				}
+			}
+		}
+	}
 }

@@ -311,6 +311,11 @@ const (
 	// a block header and max possible transaction count.
 	blockHeaderOverhead = wire.MaxBlockHeaderPayload + wire.MaxVarIntPayload
 
+	// maxSSFeeTxSize bounds the serialized size of one SSFee transaction
+	// (one input, a marker and a payout output, 32-byte SKA amounts) for
+	// reserving template space.
+	maxSSFeeTxSize = 256
+
 	// coinbaseFlags is some extra data appended to the coinbase script
 	// sig.
 	coinbaseFlags = "/mond/"
@@ -2180,6 +2185,19 @@ mempoolLoop:
 		mempoolPendingBytes[coinType] += txSize
 	}
 
+	// varHoldBack is the space SKA transactions leave free for VAR: the bytes
+	// of queued VAR transactions that compete with SKA at regular stake
+	// priority and fit in VAR's base allocation, up to that allocation.  The
+	// heap compares fee rates across coins, so under SKA load SKA would
+	// otherwise fill the block first.  Votes, auto-revocations and tickets pop
+	// before SKA regardless.
+	competesWithSKA := func(item *txPrioItem) bool {
+		return item != nil && item.coinType == cointype.CoinTypeVAR &&
+			txStakePriority(item.txType, item.autoRevocation,
+				item.isSKAEmission) == regOrRevocPriority
+	}
+	var varHoldBack, varCompetingUsed uint32
+
 	// Log initial allocation based on actual mempool demand.
 	// This helps diagnose issues where SKA reserves space but has no transactions.
 	if len(mempoolPendingBytes) > 0 {
@@ -2190,6 +2208,13 @@ mempoolLoop:
 		var varAllocSize uint32
 		if varAlloc != nil {
 			varAllocSize = varAlloc.FinalAllocation
+			for _, item := range prioItemMap {
+				size := uint32(item.txDesc.Tx.MsgTx().SerializeSize())
+				if competesWithSKA(item) && size <= varAlloc.BaseAllocation {
+					varHoldBack += size
+				}
+			}
+			varHoldBack = min(varHoldBack, varAlloc.BaseAllocation)
 		}
 
 		log.Debugf("Block template mempool analysis: VAR pending=%d bytes, "+
@@ -2225,6 +2250,61 @@ mempoolLoop:
 				}
 			}
 		}
+	}
+
+	// Create a standard coinbase transaction paying to the provided
+	// address.  NOTE: The coinbase value will be updated to include the
+	// fees from the selected transactions later after they have actually
+	// been selected.  It is created here to detect any errors early
+	// before potentially doing a lot of work below.  The extra nonce helps
+	// ensure the transaction is not a duplicate transaction (paying the
+	// same value to the same public key address would otherwise be an
+	// identical transaction for block version 1).
+	// Decred: We need to move this downwards because of the requirements
+	// to incorporate voters and potential voters.
+	//
+	// NOTE: we have to do this early to deal with stakebase.
+	coinbaseScript := []byte{0x00, 0x00}
+	coinbaseScript = append(coinbaseScript, []byte(coinbaseFlags)...)
+
+	// Add a random coinbase nonce to ensure that tx prefix hash
+	// so that our merkle root is unique for lookups needed for
+	// getwork, etc.
+	opReturnPkScript, err := standardCoinbaseOpReturn(uint32(nextBlockHeight))
+	if err != nil {
+		return nil, err
+	}
+
+	// The validator's per-coin allocation accepts any split between coins
+	// once the transactions total at most the consensus maximum minus one
+	// byte per active SKA type (see TestAllocationAcceptsBelowMax).  The
+	// header already keeps them that far under for fewer than 182 SKA
+	// types; the cap below keeps it true for any number.
+	//
+	// The selected transactions must also leave room for what is added after
+	// selection.  The coinbase and treasurybase are sized from copies built
+	// now (their size does not depend on the voters or the fees); SSFee space
+	// is reserved per coin type with fees in the block.
+	maxTemplateSize := min(g.cfg.Policy.BlockMaxSize,
+		uint32(g.cfg.ChainParams.MaximumBlockSizes[0])-
+			uint32(len(g.cfg.ChainParams.GetActiveSKATypes())))
+	postSelectionSize := uint32(createCoinbaseTx(g.cfg.SubsidyCache, coinbaseScript,
+		opReturnPkScript, nextBlockHeight, payToAddress, 0, g.cfg.ChainParams,
+		isTreasuryEnabled, subsidySplitVariant).MsgTx().SerializeSize())
+	if isTreasuryEnabled {
+		treasuryBase, err := createTreasuryBaseTx(g.cfg.SubsidyCache, nextBlockHeight, 0)
+		if err != nil {
+			return nil, err
+		}
+		postSelectionSize += uint32(treasuryBase.MsgTx().SerializeSize())
+	}
+	var ssFeeReservePerCoin uint32
+	if nextBlockHeight >= stakeValidationHeight {
+		ssFeeReservePerCoin = (uint32(g.cfg.ChainParams.TicketsPerBlock) + 1) * maxSSFeeTxSize
+	}
+	feeCoinsInBlock := make(map[cointype.CoinType]struct{})
+	paysFee := func(txDesc *TxDesc) bool {
+		return txDesc.Fee > 0 || (txDesc.SKAFee != nil && txDesc.SKAFee.Sign() > 0)
 	}
 
 	transactionTracker := blockalloc.NewTransactionSizeTracker(blockSpaceAllocator.BlockSpaceAllocator)
@@ -2437,13 +2517,35 @@ nextPriorityQueueItem:
 			continue
 		}
 
-		// Enforce coin type-based block space allocation.
+		// Enforce maximum block size, leaving room for the transactions
+		// added after selection and, for SKA, VAR's held-back share.  Also
+		// check for overflow.
 		txSize := uint32(tx.MsgTx().SerializeSize())
 		blockPlusTxSize := blockSize + txSize + uint32(ancestorStats.SizeBytes)
-
-		// Check for arithmetic overflow
-		if blockPlusTxSize < blockSize {
-			log.Debugf("Skipping tx %s due to size arithmetic overflow", tx.Hash())
+		coinType := blockalloc.GetTransactionCoinType(tx)
+		// Votes skip the reserve, as in dcrd: a block short of votes is
+		// worse than a few hundred bytes over a tiny policy max.  Every later
+		// transaction still leaves the room.
+		var reserve uint32
+		if prioItem.txType != stake.TxTypeSSGen {
+			reserve = postSelectionSize + ssFeeReservePerCoin*uint32(len(feeCoinsInBlock))
+			if _, ok := feeCoinsInBlock[coinType]; !ok &&
+				(paysFee(prioItem.txDesc) || ancestorStats.Fees > 0) {
+				reserve += ssFeeReservePerCoin
+			}
+		}
+		if coinType.IsSKA() && varCompetingUsed < varHoldBack {
+			reserve += varHoldBack - varCompetingUsed
+			if _, ok := feeCoinsInBlock[cointype.CoinTypeVAR]; !ok {
+				reserve += ssFeeReservePerCoin // the held-back VAR pays fees
+			}
+		}
+		if blockPlusTxSize < blockSize ||
+			blockPlusTxSize+reserve >= maxTemplateSize {
+			log.Debugf("Skipping tx %s (size %v) because it would exceed "+
+				"the max block size; cur block size %v, reserved %v, "+
+				"cur num tx %v", tx.Hash(), txSize, blockSize, reserve,
+				len(blockTxns))
 			logSkippedDeps(tx, deps)
 			miningView.reject(tx.Hash())
 			continue
@@ -2454,7 +2556,6 @@ nextPriorityQueueItem:
 		// 1. They are the first transaction of their SKA type (always fit)
 		// 2. They must be included at emission height (critical system transaction)
 		// 3. Block space is guaranteed to be available for them
-		coinType := blockalloc.GetTransactionCoinType(tx)
 		isSKAEmission := wire.IsSKAEmissionTransaction(tx.MsgTx())
 
 		if isSKAEmission {
@@ -2621,6 +2722,12 @@ nextPriorityQueueItem:
 
 			// Update block space allocation tracking
 			transactionTracker.AddTransaction(bundledTx)
+			if paysFee(bundledTxDesc) {
+				feeCoinsInBlock[blockalloc.GetTransactionCoinType(bundledTx)] = struct{}{}
+			}
+			if competesWithSKA(prioItemMap[*bundledTxHash]) {
+				varCompetingUsed += uint32(bundledTx.MsgTx().SerializeSize())
+			}
 
 			// Fee recording for this tx happened at mempool acceptance; recording
 			// again here would over-weight self-mined txs on high-hashrate nodes
@@ -2753,29 +2860,6 @@ nextPriorityQueueItem:
 
 	// Build tx list for stake tx.
 	blockTxnsStake := make([]*dcrutil.Tx, 0, len(blockTxns))
-
-	// Create a standard coinbase transaction paying to the provided
-	// address.  NOTE: The coinbase value will be updated to include the
-	// fees from the selected transactions later after they have actually
-	// been selected.  It is created here to detect any errors early
-	// before potentially doing a lot of work below.  The extra nonce helps
-	// ensure the transaction is not a duplicate transaction (paying the
-	// same value to the same public key address would otherwise be an
-	// identical transaction for block version 1).
-	// Decred: We need to move this downwards because of the requirements
-	// to incorporate voters and potential voters.
-	//
-	// NOTE: we have to do this early to deal with stakebase.
-	coinbaseScript := []byte{0x00, 0x00}
-	coinbaseScript = append(coinbaseScript, []byte(coinbaseFlags)...)
-
-	// Add a random coinbase nonce to ensure that tx prefix hash
-	// so that our merkle root is unique for lookups needed for
-	// getwork, etc.
-	opReturnPkScript, err := standardCoinbaseOpReturn(uint32(nextBlockHeight))
-	if err != nil {
-		return nil, err
-	}
 
 	// Stake tx ordering in stake tree:
 	// 1. Stakebase/TreasuryBase (if treasury enabled)
