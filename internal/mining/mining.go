@@ -1326,7 +1326,7 @@ func (g *BlkTmplGenerator) maybeInsertStakeTx(stx *dcrutil.Tx, treeValid bool, i
 		}
 
 		entry := view.LookupEntry(txIn.PreviousOutPoint)
-		if entry == nil {
+		if entry == nil || entry.IsSpent() {
 			missingInput = true
 			break
 		} else {
@@ -3348,7 +3348,10 @@ nextPriorityQueueItem:
 
 		for _, txIn := range tx.MsgTx().TxIn {
 			entry := view.LookupEntry(txIn.PreviousOutPoint)
-			if entry == nil {
+			// A spent entry is not on chain from this tip's point of view
+			// (a disapproved regular tree, or a spend not yet flushed from
+			// the utxo cache), so it must come from this block as well.
+			if entry == nil || entry.IsSpent() {
 				// Set a flag with the index so we can properly set
 				// the fraud proof below.
 				txIn.BlockIndex = wire.NullBlockIndex
