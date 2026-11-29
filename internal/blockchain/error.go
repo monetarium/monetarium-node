@@ -430,6 +430,10 @@ const (
 	// ErrSSFeeExpiry indicates an SSFee transaction sets an expiry.
 	ErrSSFeeExpiry = ErrorKind("ErrSSFeeExpiry")
 
+	// ErrSSFeeMarkerHeight indicates an SSFee marker of an SSFee transaction
+	// encodes a height other than the height of the block that contains it.
+	ErrSSFeeMarkerHeight = ErrorKind("ErrSSFeeMarkerHeight")
+
 	// ErrNoStakeTx indicates there were no stake transactions found in a
 	// block after stake validation height.
 	ErrNoStakeTx = ErrorKind("ErrNoStakeTx")
