@@ -34,6 +34,11 @@ func newSKAEmissionRuleHarness(t *testing.T, emitOffset, window int64) (*chainge
 	t.Helper()
 
 	params := cloneParams(chaincfg.RegNetParams())
+
+	// Force the header commitments agenda so the data commitment is proven
+	// early and positional failures mark the block invalid, as on the networks
+	// whose parameters force the agenda.
+	forceDeploymentResult(t, params, chaincfg.VoteIDHeaderCommitments, "no")
 	priv, err := secp256k1.GeneratePrivateKey()
 	if err != nil {
 		t.Fatalf("failed to generate emission key: %v", err)

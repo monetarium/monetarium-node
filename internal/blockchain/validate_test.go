@@ -524,6 +524,20 @@ func TestCheckConnectBlockTemplate(t *testing.T) {
 	})
 	rejectedBlockTemplate(ErrNotEnoughStake)
 
+	// Create a block template that does not commit to its data and also has
+	// a transaction output that fails sanity.  The data commitment is checked
+	// first.
+	//
+	//   ... -> bm#
+	//             \-> btmr
+	g.SetTip(tipName)
+	g.NextBlock("btmr", nil, tempTicketOuts, func(b *wire.MsgBlock) {
+		changeNonce(b)
+		b.Transactions[0].TxOut[0].Value = -1
+		b.Header.MerkleRoot[0] ^= 0x01
+	})
+	rejectedBlockTemplate(ErrBadMerkleRoot)
+
 	// ---------------------------------------------------------------------
 	// Generate enough blocks to reach the stake enabled height while
 	// creating ticket purchases that spend from the coinbases matured
@@ -2973,5 +2987,143 @@ func TestDualCoinTransactionValidation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCheckBlockDataPreconditions ensures the early data commitment checks
+// apply the merkle root algorithm that the header commitments agenda requires
+// when the chain parameters force its state, accept either algorithm without
+// proving the commitment otherwise, and reject data matching neither.
+func TestCheckBlockDataPreconditions(t *testing.T) {
+	regNetForcedNo := chaincfg.RegNetParams()
+	forceDeploymentResult(t, regNetForcedNo, chaincfg.VoteIDHeaderCommitments,
+		"no")
+
+	// Build block data with both transaction trees populated so the two
+	// algorithms commit to it differently.  The stake tree has an odd number
+	// of transactions so repeating the last one keeps its merkle root, and the
+	// last one pays SKA.
+	var stakeTxns []*wire.MsgTx
+	for i := uint32(1); i <= 3; i++ {
+		stakeTx := wire.NewMsgTx()
+		stakeTx.AddTxIn(wire.NewTxIn(&wire.OutPoint{Index: i}, 0, nil))
+		stakeTx.AddTxOut(wire.NewTxOut(0, []byte{0x6a}))
+		stakeTxns = append(stakeTxns, stakeTx)
+	}
+	stakeTxns[2].TxOut[0] = wire.NewTxOutSKA(big.NewInt(5), 1, []byte{0x6a})
+	newBlock := func(variant merkleRootVariant) *dcrutil.Block {
+		msgBlock := &wire.MsgBlock{
+			Transactions:  chaincfg.RegNetParams().GenesisBlock.Transactions,
+			STransactions: append([]*wire.MsgTx(nil), stakeTxns...),
+		}
+		header := &msgBlock.Header
+		header.Size = uint32(msgBlock.SerializeSize())
+		switch variant {
+		case mrvOriginal:
+			header.MerkleRoot = standalone.CalcTxTreeMerkleRoot(
+				msgBlock.Transactions)
+			header.StakeRoot = standalone.CalcTxTreeMerkleRoot(
+				msgBlock.STransactions)
+		case mrvDCP0005:
+			header.MerkleRoot = standalone.CalcCombinedTxTreeMerkleRoot(
+				msgBlock.Transactions, msgBlock.STransactions)
+		}
+		return dcrutil.NewBlock(msgBlock)
+	}
+	tampered := func(variant merkleRootVariant) *dcrutil.Block {
+		block := newBlock(variant)
+		block.MsgBlock().STransactions[0] = stakeTxns[0].Copy()
+		block.MsgBlock().STransactions[0].TxOut[0].Value = 1
+		return block
+	}
+	duplicated := func(variant merkleRootVariant) *dcrutil.Block {
+		msgBlock := newBlock(variant).MsgBlock()
+		msgBlock.STransactions = append(msgBlock.STransactions,
+			stakeTxns[len(stakeTxns)-1])
+		if err := checkMerkleRoots(msgBlock, variant); err != nil {
+			t.Fatalf("repeated transaction changed the merkle root: %v", err)
+		}
+		return dcrutil.NewBlock(msgBlock)
+	}
+	skaTampered := func(variant merkleRootVariant) *dcrutil.Block {
+		block := newBlock(variant)
+		block.MsgBlock().STransactions[2] = stakeTxns[2].Copy()
+		block.MsgBlock().STransactions[2].TxOut[0].SKAValue = big.NewInt(6)
+		return block
+	}
+
+	// A block relayed at the protocol version before SKA values were encoded
+	// loses the SKA output value, so it is not the data its header commits to.
+	legacyRelayed := func(variant merkleRootVariant) *dcrutil.Block {
+		var buf bytes.Buffer
+		err := newBlock(variant).MsgBlock().BtcEncode(&buf, wire.DualCoinVersion)
+		if err != nil {
+			t.Fatalf("failed to encode block: %v", err)
+		}
+		var msgBlock wire.MsgBlock
+		err = msgBlock.BtcDecode(&buf, wire.DualCoinVersion)
+		if err != nil {
+			t.Fatalf("failed to decode block: %v", err)
+		}
+		if msgBlock.STransactions[2].TxOut[0].SKAValue != nil {
+			t.Fatal("legacy decoding kept the SKA output value")
+		}
+		return dcrutil.NewBlock(&msgBlock)
+	}
+
+	oversized := func(variant merkleRootVariant) *dcrutil.Block {
+		msgBlock := newBlock(variant).MsgBlock()
+		msgBlock.STransactions[0] = stakeTxns[0].Copy()
+		msgBlock.STransactions[0].TxOut[0].PkScript = make([]byte,
+			wire.MaxBlockPayload)
+		msgBlock.Header.Size = uint32(msgBlock.SerializeSize())
+		return dcrutil.NewBlock(msgBlock)
+	}
+	sizeClaimed := func(variant merkleRootVariant, delta int) *dcrutil.Block {
+		msgBlock := newBlock(variant).MsgBlock()
+		msgBlock.Header.Size = uint32(int(msgBlock.Header.Size) + delta)
+		return dcrutil.NewBlock(msgBlock)
+	}
+
+	tests := []struct {
+		name       string
+		params     *chaincfg.Params
+		block      *dcrutil.Block
+		wantProven bool
+		wantErr    error
+	}{
+		{"mainnet DCP0005", chaincfg.MainNetParams(), newBlock(mrvDCP0005), true, nil},
+		{"mainnet original", chaincfg.MainNetParams(), newBlock(mrvOriginal), false, ErrBadMerkleRoot},
+		{"mainnet tampered", chaincfg.MainNetParams(), tampered(mrvDCP0005), false, ErrBadMerkleRoot},
+		{"mainnet duplicated", chaincfg.MainNetParams(), duplicated(mrvDCP0005), false, ErrWrongBlockSize},
+		{"mainnet SKA tampered", chaincfg.MainNetParams(), skaTampered(mrvDCP0005), false, ErrBadMerkleRoot},
+		{"mainnet legacy relayed", chaincfg.MainNetParams(), legacyRelayed(mrvDCP0005), false, ErrWrongBlockSize},
+		{"mainnet oversized", chaincfg.MainNetParams(), oversized(mrvDCP0005), false, ErrBlockTooBig},
+		{"mainnet body smaller than header", chaincfg.MainNetParams(), sizeClaimed(mrvDCP0005, 1), false, ErrWrongBlockSize},
+		{"mainnet body larger than header", chaincfg.MainNetParams(), sizeClaimed(mrvDCP0005, -1), false, ErrWrongBlockSize},
+		{"testnet DCP0005", chaincfg.TestNet3Params(), newBlock(mrvDCP0005), true, nil},
+		{"testnet original", chaincfg.TestNet3Params(), newBlock(mrvOriginal), false, ErrBadMerkleRoot},
+		{"simnet DCP0005", chaincfg.SimNetParams(), newBlock(mrvDCP0005), true, nil},
+		{"simnet original", chaincfg.SimNetParams(), newBlock(mrvOriginal), false, ErrBadMerkleRoot},
+		{"regnet forced no original", regNetForcedNo, newBlock(mrvOriginal), true, nil},
+		{"regnet forced no DCP0005", regNetForcedNo, newBlock(mrvDCP0005), false, ErrBadMerkleRoot},
+		{"regnet voted original", chaincfg.RegNetParams(), newBlock(mrvOriginal), false, nil},
+		{"regnet voted DCP0005", chaincfg.RegNetParams(), newBlock(mrvDCP0005), false, nil},
+		{"regnet voted tampered", chaincfg.RegNetParams(), tampered(mrvOriginal), false, ErrBadMerkleRoot},
+		{"regnet voted duplicated", chaincfg.RegNetParams(), duplicated(mrvOriginal), false, ErrWrongBlockSize},
+	}
+
+	for _, test := range tests {
+		bc := newFakeChain(test.params)
+		proven, err := bc.checkBlockDataPreconditions(test.block)
+		if !errors.Is(err, test.wantErr) {
+			t.Errorf("%s: mismatched error -- got %v, want %v", test.name, err,
+				test.wantErr)
+			continue
+		}
+		if proven != test.wantProven {
+			t.Errorf("%s: mismatched proven flag -- got %v, want %v",
+				test.name, proven, test.wantProven)
+		}
 	}
 }
