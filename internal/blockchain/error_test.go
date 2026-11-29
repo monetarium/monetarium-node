@@ -106,6 +106,7 @@ func TestErrorKindStringer(t *testing.T) {
 		{ErrStakeFees, "ErrStakeFees"},
 		{ErrBadSSFeeInput, "ErrBadSSFeeInput"},
 		{ErrSSFeeExpiry, "ErrSSFeeExpiry"},
+		{ErrSSFeeMarkerHeight, "ErrSSFeeMarkerHeight"},
 		{ErrNoStakeTx, "ErrNoStakeTx"},
 		{ErrBadBlockHeight, "ErrBadBlockHeight"},
 		{ErrBlockOneTx, "ErrBlockOneTx"},

@@ -8,9 +8,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
@@ -21,13 +21,6 @@ import (
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
 )
-
-// ChainStateProvider defines the interface for accessing blockchain state
-// needed for SKA emission validation.
-type ChainStateProvider interface {
-	HasSKAEmissionOccurred(cointype.CoinType) bool
-	GetSKAEmissionNonce(cointype.CoinType) uint64
-}
 
 // isSKAEmissionWindow returns whether the provided block height is within
 // the emission window for the specified SKA coin type.
@@ -88,28 +81,100 @@ func (b *BlockChain) HasVotePassedAtHeight(voteID string, blockHeight int64) boo
 	return b.hasVotePassed(voteID, node)
 }
 
-// skaEmissionStateError describes an SKA emission that conflicts with the
-// recorded emission state, such as an unexpected nonce or an emitted coin type.
-type skaEmissionStateError string
+// disapprovedSKAEmissionCounts defines whether an SKA emission in a regular
+// transaction tree that the next block disapproves still counts as the
+// emission of its coin type.  When false, the emission is undone along with the
+// rest of the tree, so the coin type can be emitted again from the block after
+// the disapproving one.  When true, the coin type stays emitted on that chain.
+const disapprovedSKAEmissionCounts = true
 
-// Error satisfies the error interface.
-func (e skaEmissionStateError) Error() string {
-	return string(e)
+// skaAncestryKey identifies a block and an SKA coin type in the memoized
+// ancestry results.
+type skaAncestryKey struct {
+	hash     chainhash.Hash
+	coinType cointype.CoinType
 }
 
-// isSKAEmissionStateError returns whether err is or wraps a
-// skaEmissionStateError.
-func isSKAEmissionStateError(err error) bool {
-	var stateErr skaEmissionStateError
-	return errors.As(err, &stateErr)
+// maxSKAAncestryEntries bounds the memoized ancestry results; the memo is
+// cleared once it grows past this size.
+const maxSKAAncestryEntries = 100000
+
+// skaBlockEmits returns whether the block of the passed node emits coinType.
+func (b *BlockChain) skaBlockEmits(coinType cointype.CoinType, n *blockNode) (bool, error) {
+	block, err := b.fetchBlockByNode(n)
+	if err != nil {
+		return false, err
+	}
+	for _, emission := range extractSKAEmissionsFromBlock(block, n.height) {
+		if emission.CoinType == coinType {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
-// CheckSKAEmissionAlreadyExists checks if a coin type has already been emitted
-// in the blockchain. This now uses the persistent blockchain state for O(1)
-// lookups instead of scanning blocks.
-func CheckSKAEmissionAlreadyExists(coinType cointype.CoinType, chain ChainStateProvider) bool {
-	// Use blockchain state for efficient and reliable emission tracking
-	return chain.HasSKAEmissionOccurred(coinType)
+// skaEmittedInAncestry returns whether coinType is emitted in prevNode or one
+// of its ancestors.  An emission in prevNode always counts, even when the block
+// that extends it disapproves it, while an emission in an older ancestor counts
+// when its child on the path approves it or disapprovedSKAEmissionCounts is
+// set.
+//
+// The result for the ancestors is memoized per block and coin type, so apart
+// from prevNode itself each block in the coin's emission window is loaded at
+// most once per coin type for this purpose until the memo is cleared.
+//
+// This function MUST be called with the chain lock held (for reads).
+func (b *BlockChain) skaEmittedInAncestry(coinType cointype.CoinType, prevNode *blockNode) (bool, error) {
+	config, ok := b.chainParams.SKACoins[coinType]
+	if !ok {
+		return false, nil
+	}
+
+	// Emissions are only valid from the start of the coin's emission window.
+	start := int64(config.EmissionHeight)
+	if prevNode == nil || prevNode.height < start {
+		return false, nil
+	}
+	emitted, err := b.skaBlockEmits(coinType, prevNode)
+	if err != nil || emitted {
+		return emitted, err
+	}
+
+	b.skaAncestryMtx.Lock()
+	defer b.skaAncestryMtx.Unlock()
+	if b.skaAncestry == nil || len(b.skaAncestry) > maxSKAAncestryEntries {
+		b.skaAncestry = make(map[skaAncestryKey]bool)
+	}
+
+	// Walk back from prevNode to the first block with a memoized result or
+	// whose parent is before the window, then fill in the results for the
+	// blocks on the way back up.  The result for a block is whether the coin
+	// type is emitted in one of its ancestors.
+	var path []*blockNode
+	var emittedBefore bool
+	for n := prevNode; ; n = n.parent {
+		if v, ok := b.skaAncestry[skaAncestryKey{n.hash, coinType}]; ok {
+			emittedBefore = v
+			break
+		}
+		if n.parent == nil || n.parent.height < start {
+			b.skaAncestry[skaAncestryKey{n.hash, coinType}] = false
+			break
+		}
+		path = append(path, n)
+	}
+	for i := len(path) - 1; i >= 0; i-- {
+		child := path[i]
+		emits, err := b.skaBlockEmits(coinType, child.parent)
+		if err != nil {
+			return false, err
+		}
+		counts := disapprovedSKAEmissionCounts ||
+			voteBitsApproveParent(child.voteBits)
+		emittedBefore = emittedBefore || (emits && counts)
+		b.skaAncestry[skaAncestryKey{child.hash, coinType}] = emittedBefore
+	}
+	return emittedBefore, nil
 }
 
 // CreateAuthorizedSKAEmissionTransaction creates a cryptographically authorized
@@ -159,8 +224,7 @@ func CreateAuthorizedSKAEmissionTransaction(auth *chaincfg.SKAEmissionAuth,
 
 	// NOTE: Nonce checking is NOT performed during transaction creation
 	// because wallets cannot reliably know the chain state due to reorgs and lag.
-	// The nonce will be validated during block acceptance in validateEmissionAuthorization
-	// which uses the actual blockchain state for proper replay protection.
+	// The nonce is validated in validateEmissionAuthorization.
 
 	// Validate emission amounts
 	if len(emissionAddresses) != len(amounts) {
@@ -309,21 +373,22 @@ func createEmissionAuthScript(auth *chaincfg.SKAEmissionAuth) ([]byte, error) {
 
 // ValidateAuthorizedSKAEmissionTransaction validates that a transaction is a valid
 // cryptographically authorized SKA emission transaction with full security controls
-// including signature verification and replay protection.
+// including signature verification.
 //
 // This performs comprehensive validation beyond the fast detection in
 // wire.IsSKAEmissionTransaction, including:
 // - Cryptographic signature verification
-// - Nonce-based replay protection
+// - Nonce check (the nonce must be 1)
 // - Emission window validation
 // - Authorization amount matching
 // - Governance parameter enforcement
 //
 // Note: Stakeholder vote activation (for SKA2+) is checked at block validation level
 // in CheckSKAEmissionInBlock, not here, to allow mempool to accept transactions before
-// vote passes.
+// vote passes.  That function also enforces that each coin type is emitted once
+// in the block's ancestry, which is what prevents a replayed emission.
 func ValidateAuthorizedSKAEmissionTransaction(tx *wire.MsgTx, blockHeight int64,
-	chain ChainStateProvider, chainParams *chaincfg.Params) error {
+	chainParams *chaincfg.Params) error {
 
 	// Check if this is within a valid emission window for any SKA coin type
 	// We need to check the transaction outputs to determine the coin type
@@ -369,16 +434,9 @@ func ValidateAuthorizedSKAEmissionTransaction(tx *wire.MsgTx, blockHeight int64,
 		return fmt.Errorf("invalid emission authorization: %w", err)
 	}
 
-	// Validate authorization against chain parameters.  A conflict with the
-	// recorded emission state is only reported once every other check has
-	// passed.
-	stateErr := validateEmissionAuthorization(auth, chain, chainParams)
-	if stateErr != nil {
-		stateErr = fmt.Errorf("emission authorization validation failed: %w",
-			stateErr)
-		if !isSKAEmissionStateError(stateErr) {
-			return stateErr
-		}
+	// Validate authorization against chain parameters
+	if err := validateEmissionAuthorization(auth, chainParams); err != nil {
+		return fmt.Errorf("emission authorization validation failed: %w", err)
 	}
 
 	// CRITICAL Verify the cryptographic signature
@@ -543,11 +601,7 @@ func ValidateAuthorizedSKAEmissionTransaction(tx *wire.MsgTx, blockHeight int64,
 			emissionEnd, tx.Expiry)
 	}
 
-	// Note: Nonce is NOT updated here during validation to avoid side effects.
-	// The nonce will be updated when the block is successfully connected to the chain
-	// in CheckSKAEmissionInBlock to ensure replay protection only after commitment.
-
-	return stateErr
+	return nil
 }
 
 // verifyEmissionSignature verifies the cryptographic signature of an emission transaction.
@@ -740,7 +794,7 @@ func extractEmissionAuthorization(sigScript []byte) (*chaincfg.SKAEmissionAuth, 
 
 // validateEmissionAuthorization validates the cryptographic authorization
 // against the chain parameters and verifies the signature.
-func validateEmissionAuthorization(auth *chaincfg.SKAEmissionAuth, chain ChainStateProvider, chainParams *chaincfg.Params) error {
+func validateEmissionAuthorization(auth *chaincfg.SKAEmissionAuth, chainParams *chaincfg.Params) error {
 	// Check if emission is authorized for this coin type
 	authorizedKey := chainParams.GetSKAEmissionKey(auth.CoinType)
 	if authorizedKey == nil {
@@ -753,16 +807,18 @@ func validateEmissionAuthorization(auth *chaincfg.SKAEmissionAuth, chain ChainSt
 		return fmt.Errorf("unauthorized emission key for coin type %d", auth.CoinType)
 	}
 
-	// Check nonce for replay protection - must be exactly one more than the current nonce
-	// Use blockchain state instead of chainParams for proper persistence
-	currentNonce := chain.GetSKAEmissionNonce(auth.CoinType)
-	expectedNonce := currentNonce + 1
-	if auth.Nonce != expectedNonce {
-		return skaEmissionStateError(fmt.Sprintf("invalid nonce: expected %d, "+
-			"got %d", expectedNonce, auth.Nonce))
+	// Each coin type is emitted once, so the only valid nonce is 1.
+	if auth.Nonce != 1 {
+		return fmt.Errorf("invalid nonce: expected 1, got %d", auth.Nonce)
 	}
 
 	return nil
+}
+
+// skaEmissionRuleError returns an ErrInvalidSKAEmission rule error with the
+// formatted description.
+func skaEmissionRuleError(format string, args ...any) RuleError {
+	return ruleError(ErrInvalidSKAEmission, fmt.Sprintf(format, args...))
 }
 
 // CheckSKAEmissionInBlock validates SKA emission rules for a block at the given height.
@@ -771,6 +827,8 @@ func validateEmissionAuthorization(auth *chaincfg.SKAEmissionAuth, chain ChainSt
 // 2. Non-emission windows must not contain any SKA emission transactions
 // 3. No SKA transactions are allowed before activation height
 // 4. Each coin type can only be emitted once (first valid emission wins)
+//
+// Violations are returned as rule errors with ErrInvalidSKAEmission.
 //
 // This function is called with the chain lock held and must not acquire it again.
 func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
@@ -791,10 +849,6 @@ func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
 	var skaTxCount int
 	emissionTxCoinTypes := make(map[cointype.CoinType]bool)
 
-	// A conflict with the recorded emission state is only reported once every
-	// other check has passed.
-	var stateErr error
-
 	// Check all transactions in the block
 	for i, tx := range block.Transactions() {
 		msgTx := tx.MsgTx()
@@ -804,20 +858,12 @@ func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
 			emissionTxCount++
 
 			// Validate the emission transaction with full cryptographic authorization
-			if err := ValidateAuthorizedSKAEmissionTransaction(msgTx, blockHeight, chain, chainParams); err != nil {
-				err = fmt.Errorf("invalid SKA emission transaction at index %d: %w", i, err)
-				if !isSKAEmissionStateError(err) {
-					return err
-				}
-				if stateErr == nil {
-					stateErr = err
-				}
+			if err := ValidateAuthorizedSKAEmissionTransaction(msgTx, blockHeight, chainParams); err != nil {
+				return skaEmissionRuleError(
+					"invalid SKA emission transaction at index %d: %v", i, err)
 			}
 
-			// Note: Nonce update is handled separately during actual block connection
-			// to avoid double-updates during validation phases.
-
-			// Track which coin types are being emitted and check for previous emissions
+			// Track which coin types are being emitted
 			txCoinTypes := make(map[cointype.CoinType]bool)
 			for _, txOut := range msgTx.TxOut {
 				coinType := txOut.CoinType
@@ -831,7 +877,7 @@ func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
 
 				// Check for multiple emission transactions in the same block
 				if emissionTxCoinTypes[coinType] {
-					return fmt.Errorf("multiple emission transactions for coin type %d at height %d - only one emission per coin type allowed", coinType, blockHeight)
+					return skaEmissionRuleError("multiple emission transactions for coin type %d at height %d - only one emission per coin type allowed", coinType, blockHeight)
 				}
 
 				// For SKA2 and higher coin types, verify stakeholder vote has passed
@@ -841,17 +887,9 @@ func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
 					// Use hasVotePassed with prevNode to avoid re-acquiring the chain lock
 					// that the caller already holds (prevents deadlock)
 					if !chain.hasVotePassed(voteID, prevNode) {
-						return fmt.Errorf("cannot emit %s at height %d: stakeholder vote %s has not activated this coin type",
+						return skaEmissionRuleError("cannot emit %s at height %d: stakeholder vote %s has not activated this coin type",
 							coinType, blockHeight, voteID)
 					}
-				}
-
-				// Check if this coin type has already been emitted in previous blocks
-				// This uses the blockchain state for O(1) lookups and proper reorg handling
-				if CheckSKAEmissionAlreadyExists(coinType, chain) && stateErr == nil {
-					stateErr = skaEmissionStateError(fmt.Sprintf("SKA coin type %d "+
-						"has already been emitted - only one emission per coin "+
-						"type allowed", coinType))
 				}
 
 				emissionTxCoinTypes[coinType] = true
@@ -879,7 +917,7 @@ func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
 					config := chainParams.SKACoins[coinType]
 					emissionStart := int64(config.EmissionHeight)
 					emissionEnd := emissionStart + int64(config.EmissionWindow)
-					return fmt.Errorf("emission transaction for coin type %d at height %d is outside emission window (%d-%d)",
+					return skaEmissionRuleError("emission transaction for coin type %d at height %d is outside emission window (%d-%d)",
 						coinType, blockHeight, emissionStart, emissionEnd)
 				}
 				// Emission transaction validated successfully
@@ -888,7 +926,7 @@ func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
 	} else {
 		// Non-emission windows must not have emission transactions
 		if emissionTxCount > 0 {
-			return fmt.Errorf("block at height %d contains %d SKA emission transactions but is not in emission window",
+			return skaEmissionRuleError("block at height %d contains %d SKA emission transactions but is not in emission window",
 				blockHeight, emissionTxCount)
 		}
 	}
@@ -910,11 +948,33 @@ func CheckSKAEmissionInBlock(block *dcrutil.Block, prevNode *blockNode,
 	// Verify all used coin types are active
 	for coinType := range usedCoinTypes {
 		if !chainParams.IsSKACoinTypeActive(coinType) {
-			return fmt.Errorf("SKA transactions not allowed for inactive coin type %d", coinType)
+			return skaEmissionRuleError("SKA transactions not allowed for inactive coin type %d", coinType)
 		}
 	}
 
-	return stateErr
+	// Each coin type can only be emitted once in the ancestry of the block.
+	// This is checked last since it loads the ancestor blocks, in coin type
+	// order so the outcome does not depend on map iteration.
+	coinTypes := make([]cointype.CoinType, 0, len(emissionTxCoinTypes))
+	for coinType := range emissionTxCoinTypes {
+		coinTypes = append(coinTypes, coinType)
+	}
+	sort.Slice(coinTypes, func(i, j int) bool {
+		return coinTypes[i] < coinTypes[j]
+	})
+	for _, coinType := range coinTypes {
+		emitted, err := chain.skaEmittedInAncestry(coinType, prevNode)
+		if err != nil {
+			return err
+		}
+		if emitted {
+			return skaEmissionRuleError("SKA coin "+
+				"type %d has already been emitted - only one emission per "+
+				"coin type allowed", coinType)
+		}
+	}
+
+	return nil
 }
 
 // extractSKAEmissionsFromBlock extracts all SKA emission records from a block.

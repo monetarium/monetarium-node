@@ -23,6 +23,7 @@ func TestErrorKindStringer(t *testing.T) {
 		{ErrDuplicate, "ErrDuplicate"},
 		{ErrCoinbase, "ErrCoinbase"},
 		{ErrTreasurybase, "ErrTreasurybase"},
+		{ErrSSFee, "ErrSSFee"},
 		{ErrExpired, "ErrExpired"},
 		{ErrNonStandard, "ErrNonStandard"},
 		{ErrDustOutput, "ErrDustOutput"},

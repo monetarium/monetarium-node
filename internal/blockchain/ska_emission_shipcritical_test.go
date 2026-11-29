@@ -124,17 +124,8 @@ func TestShipCriticalSecurityFixes(t *testing.T) {
 			PkScript: []byte{0x76, 0xa9, 0x14},
 		})
 
-		// Create mock chain for testing
-		chain := &BlockChain{
-			chainParams: params,
-			skaEmissionState: &SKAEmissionState{
-				nonces:  make(map[cointype.CoinType]uint64),
-				emitted: make(map[cointype.CoinType]bool),
-			},
-		}
-
 		// This should fail validation (either for signature issues or mixed coin types)
-		err := ValidateAuthorizedSKAEmissionTransaction(tx, 100, chain, params)
+		err := ValidateAuthorizedSKAEmissionTransaction(tx, 100, params)
 		if err == nil {
 			t.Error("Expected validation to fail for invalid transaction")
 		}
@@ -144,14 +135,6 @@ func TestShipCriticalSecurityFixes(t *testing.T) {
 
 	t.Run("GovernanceAmountEnforcement", func(t *testing.T) {
 		// Test that emission amount must match governance config
-		chain := &BlockChain{
-			chainParams: params,
-			skaEmissionState: &SKAEmissionState{
-				nonces:  make(map[cointype.CoinType]uint64),
-				emitted: make(map[cointype.CoinType]bool),
-			},
-		}
-
 		auth := &chaincfg.SKAEmissionAuth{
 			EmissionKey: pubKey,
 			Signature:   make([]byte, 64), // Will be set after signing
@@ -191,14 +174,14 @@ func TestShipCriticalSecurityFixes(t *testing.T) {
 
 		// Extract and validate - should fail due to amount mismatch
 		extractedAuth, _ := extractEmissionAuthorization(authScript)
-		err := validateEmissionAuthorization(extractedAuth, chain, params)
+		err := validateEmissionAuthorization(extractedAuth, params)
 		if err != nil {
 			// This is expected - nonce validation will fail first
 			// But the important part is the ValidateAuthorizedSKAEmissionTransaction check
 		}
 
 		// The full validation should catch the governance amount mismatch
-		err = ValidateAuthorizedSKAEmissionTransaction(tx, 100, chain, params)
+		err = ValidateAuthorizedSKAEmissionTransaction(tx, 100, params)
 		if err == nil {
 			t.Error("Expected validation to fail for wrong governance amount")
 		}

@@ -78,10 +78,9 @@ func TestSKAEmissionSignatureVerification(t *testing.T) {
 	signEmissionTx(t, tx, auth, privKey, params)
 
 	// Create mock blockchain with state
-	chain := createMockChain(t, params)
 
 	// Test 1: Valid signature should pass
-	err = ValidateAuthorizedSKAEmissionTransaction(tx, 150, chain, params)
+	err = ValidateAuthorizedSKAEmissionTransaction(tx, 150, params)
 	if err != nil {
 		t.Errorf("Valid emission failed validation: %v", err)
 	}
@@ -92,7 +91,7 @@ func TestSKAEmissionSignatureVerification(t *testing.T) {
 	tamperedTx := createTestEmissionTx(t, addresses, amounts, 1, params)
 	embedAuth(tamperedTx, &tamperedAuth)
 
-	err = ValidateAuthorizedSKAEmissionTransaction(tamperedTx, 150, chain, params)
+	err = ValidateAuthorizedSKAEmissionTransaction(tamperedTx, 150, params)
 	if err == nil {
 		t.Error("Tampered signature passed validation - CRITICAL SECURITY FAILURE")
 	}
@@ -104,7 +103,7 @@ func TestSKAEmissionSignatureVerification(t *testing.T) {
 	wrongTx := createTestEmissionTx(t, addresses, amounts, 1, params)
 	signEmissionTx(t, wrongTx, &wrongAuth, wrongKey, params)
 
-	err = ValidateAuthorizedSKAEmissionTransaction(wrongTx, 150, chain, params)
+	err = ValidateAuthorizedSKAEmissionTransaction(wrongTx, 150, params)
 	if err == nil {
 		t.Error("Wrong key passed validation - CRITICAL SECURITY FAILURE")
 	}
@@ -169,10 +168,9 @@ func TestSKAEmissionMinerRedirectProtection(t *testing.T) {
 	embedAuth(redirectedTx, legitAuth) // Use legitimate signature
 
 	// Create mock blockchain
-	chain := createMockChain(t, params)
 
 	// This MUST fail - signature doesn't match transaction
-	err = ValidateAuthorizedSKAEmissionTransaction(redirectedTx, 150, chain, params)
+	err = ValidateAuthorizedSKAEmissionTransaction(redirectedTx, 150, params)
 	if err == nil {
 		t.Fatal("CRITICAL: Miner redirect attack succeeded! Outputs were changed but validation passed")
 	}
@@ -240,11 +238,8 @@ func TestSKAEmissionNetworkReplayProtection(t *testing.T) {
 	// Sign for mainnet
 	signEmissionTx(t, mainnetTx, auth, privKey, mainnetParams)
 
-	// Try to replay on testnet
-	testnetChain := createMockChain(t, testnetParams)
-
 	// This MUST fail due to network ID mismatch
-	err := ValidateAuthorizedSKAEmissionTransaction(mainnetTx, 150, testnetChain, testnetParams)
+	err := ValidateAuthorizedSKAEmissionTransaction(mainnetTx, 150, testnetParams)
 	if err == nil {
 		t.Fatal("CRITICAL: Network replay attack succeeded! Transaction from mainnet accepted on testnet")
 	}
@@ -253,72 +248,6 @@ func TestSKAEmissionNetworkReplayProtection(t *testing.T) {
 	if !bytes.Contains([]byte(err.Error()), []byte("signature verification failed")) &&
 		!bytes.Contains([]byte(err.Error()), []byte("emission signature verification failed")) {
 		t.Errorf("Expected signature verification failure due to network mismatch, got: %v", err)
-	}
-}
-
-// TestSKAEmissionDuplicateProtection tests that the same coin type
-// cannot be emitted twice.
-func TestSKAEmissionDuplicateProtection(t *testing.T) {
-	const emissionAddr = "SsWKp7wtdTZYabYFYSc9cnxhwFEjA5g4pFc"
-
-	params := &chaincfg.Params{
-		Net:              wire.TestNet3,
-		PubKeyHashAddrID: [2]byte{0x0e, 0x91}, // simnet "Ss" prefix
-		SKACoins: map[cointype.CoinType]*chaincfg.SKACoinConfig{
-			1: {
-				EmissionHeight:    100,
-				EmissionWindow:    100,
-				EmissionAddresses: []string{emissionAddr},
-				EmissionAmounts:   []*big.Int{big.NewInt(1000000)},
-			},
-		},
-	}
-
-	// Set up emission key
-	privKey, _ := secp256k1.GeneratePrivateKey()
-	pubKey := privKey.PubKey()
-	params.SKACoins[1].EmissionKey = pubKey
-
-	// Create mock blockchain with coin type 1 already emitted
-	chain := createMockChain(t, params)
-	// Mark as already emitted directly without database
-	chain.skaEmissionState.nonces[1] = 1
-	chain.skaEmissionState.emitted[1] = true
-
-	// Try to emit again with nonce 2
-	addresses := []string{emissionAddr}
-	amounts := []*big.Int{big.NewInt(1000000)}
-
-	tx := createTestEmissionTx(t, addresses, amounts, 1, params)
-	auth := &chaincfg.SKAEmissionAuth{
-		EmissionKey: pubKey,
-		CoinType:    1,
-		Nonce:       2, // Next nonce
-		Amount:      big.NewInt(1000000),
-		Height:      150,
-	}
-	signEmissionTx(t, tx, auth, privKey, params)
-
-	// Check using the fast lookup function
-	alreadyExists := CheckSKAEmissionAlreadyExists(1, chain)
-	if !alreadyExists {
-		t.Error("CheckSKAEmissionAlreadyExists failed to detect existing emission")
-	}
-
-	// Should also be caught during block validation
-	block := dcrutil.NewBlock(&wire.MsgBlock{
-		Transactions: []*wire.MsgTx{tx},
-	})
-
-	// Create a prevNode for height 149 (so block is at height 150)
-	prevNode := &blockNode{height: 149}
-	err := CheckSKAEmissionInBlock(block, prevNode, chain, params)
-	if err == nil {
-		t.Fatal("CRITICAL: Duplicate emission accepted!")
-	}
-
-	if !bytes.Contains([]byte(err.Error()), []byte("already been emitted")) {
-		t.Errorf("Expected 'already been emitted' error, got: %v", err)
 	}
 }
 
@@ -343,8 +272,6 @@ func TestSKAEmissionNonceValidation(t *testing.T) {
 	pubKey := privKey.PubKey()
 	params.SKACoins[1].EmissionKey = pubKey
 
-	chain := createMockChain(t, params)
-
 	addresses := []string{emissionAddr}
 	amounts := []*big.Int{big.NewInt(1000000)}
 
@@ -359,7 +286,7 @@ func TestSKAEmissionNonceValidation(t *testing.T) {
 	}
 	signEmissionTx(t, tx0, auth0, privKey, params)
 
-	err := ValidateAuthorizedSKAEmissionTransaction(tx0, 150, chain, params)
+	err := ValidateAuthorizedSKAEmissionTransaction(tx0, 150, params)
 	if err == nil {
 		t.Error("Nonce 0 accepted - should require nonce 1")
 	}
@@ -375,7 +302,7 @@ func TestSKAEmissionNonceValidation(t *testing.T) {
 	}
 	signEmissionTx(t, tx1, auth1, privKey, params)
 
-	err = ValidateAuthorizedSKAEmissionTransaction(tx1, 150, chain, params)
+	err = ValidateAuthorizedSKAEmissionTransaction(tx1, 150, params)
 	if err != nil {
 		t.Errorf("Valid nonce 1 rejected: %v", err)
 	}
@@ -391,7 +318,7 @@ func TestSKAEmissionNonceValidation(t *testing.T) {
 	}
 	signEmissionTx(t, tx2, auth2, privKey, params)
 
-	err = ValidateAuthorizedSKAEmissionTransaction(tx2, 150, chain, params)
+	err = ValidateAuthorizedSKAEmissionTransaction(tx2, 150, params)
 	if err == nil {
 		t.Error("Nonce skip accepted - should require sequential nonces")
 	}
@@ -418,8 +345,6 @@ func TestSKAEmissionWindowValidation(t *testing.T) {
 	privKey, _ := secp256k1.GeneratePrivateKey()
 	pubKey := privKey.PubKey()
 	params.SKACoins[1].EmissionKey = pubKey
-
-	chain := createMockChain(t, params)
 
 	addresses := []string{emissionAddr}
 	amounts := []*big.Int{big.NewInt(1000000)}
@@ -448,7 +373,7 @@ func TestSKAEmissionWindowValidation(t *testing.T) {
 			}
 			signEmissionTx(t, tx, auth, privKey, params)
 
-			err := ValidateAuthorizedSKAEmissionTransaction(tx, test.blockHeight, chain, params)
+			err := ValidateAuthorizedSKAEmissionTransaction(tx, test.blockHeight, params)
 
 			if test.shouldPass && err != nil {
 				t.Errorf("Valid emission at height %d rejected: %v", test.blockHeight, err)

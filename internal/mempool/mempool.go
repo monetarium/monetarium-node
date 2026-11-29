@@ -102,10 +102,6 @@ type Config struct {
 	// This is used to prevent duplicate emissions in the mempool.
 	HasSKAEmissionOccurred func(cointype.CoinType) bool
 
-	// GetSKAEmissionNonce defines the function to get the current nonce
-	// for an SKA coin type.
-	GetSKAEmissionNonce func(cointype.CoinType) uint64
-
 	// HasVotePassedAtHeight checks if a consensus vote has passed and is active
 	// at the specified block height. This is used to validate SKA2+ emissions
 	// which require stakeholder approval before they can be mined.
@@ -324,23 +320,6 @@ type TxPool struct {
 
 	// feeCalculator for advanced fee calculation and validation
 	feeCalculator *fees.CoinTypeFeeCalculator
-}
-
-// mempoolChainAdapter adapts the mempool's function-based blockchain access
-// to the interface expected by ValidateAuthorizedSKAEmissionTransaction.
-type mempoolChainAdapter struct {
-	hasEmissionOccurred func(cointype.CoinType) bool
-	getEmissionNonce    func(cointype.CoinType) uint64
-}
-
-// HasSKAEmissionOccurred checks if SKA emission has occurred for the given coin type.
-func (m *mempoolChainAdapter) HasSKAEmissionOccurred(coinType cointype.CoinType) bool {
-	return m.hasEmissionOccurred(coinType)
-}
-
-// GetSKAEmissionNonce returns the current nonce for the given coin type.
-func (m *mempoolChainAdapter) GetSKAEmissionNonce(coinType cointype.CoinType) uint64 {
-	return m.getEmissionNonce(coinType)
 }
 
 // insertVote inserts a vote into the map of block votes.
@@ -1362,6 +1341,14 @@ func (mp *TxPool) maybeAcceptTransaction(tx *dcrutil.Tx, isNew, allowHighFees,
 	}
 	tx.SetTree(tree)
 
+	// A standalone transaction must not be an SSFee transaction.  SSFee is
+	// built only by the block template and never mined from the pool, and a
+	// null SSFee input refers to no UTXO, which the input checks below assume.
+	if txType == stake.TxTypeSSFee {
+		str := fmt.Sprintf("transaction %v is an individual SSFee", txHash)
+		return nil, txRuleError(ErrSSFee, str)
+	}
+
 	// A standalone transaction must not be a treasurybase transaction.
 	isTreasurybase := isTreasuryEnabled && txType == stake.TxTypeTreasuryBase
 	if isTreasurybase {
@@ -1428,15 +1415,9 @@ func (mp *TxPool) maybeAcceptTransaction(tx *dcrutil.Tx, isNew, allowHighFees,
 			}
 		}
 
-		// Create a chain adapter to provide blockchain state access for secure validation
-		chainAdapter := &mempoolChainAdapter{
-			hasEmissionOccurred: mp.cfg.HasSKAEmissionOccurred,
-			getEmissionNonce:    mp.cfg.GetSKAEmissionNonce,
-		}
-
 		// Perform full cryptographic validation including signature verification
 		// This ensures invalid emission transactions cannot enter the mempool
-		if err := blockchain.ValidateAuthorizedSKAEmissionTransaction(msgTx, nextBlockHeight, chainAdapter, mp.cfg.ChainParams); err != nil {
+		if err := blockchain.ValidateAuthorizedSKAEmissionTransaction(msgTx, nextBlockHeight, mp.cfg.ChainParams); err != nil {
 			str := fmt.Sprintf("transaction %v is an invalid authorized SKA emission transaction: %v", txHash, err)
 			return nil, txRuleError(ErrInvalid, str)
 		}
@@ -1648,9 +1629,8 @@ func (mp *TxPool) maybeAcceptTransaction(tx *dcrutil.Tx, isNew, allowHighFees,
 	var missingParents []wire.OutPoint
 	var updateFraudProof bool
 	isSKAEmission := wire.IsSKAEmissionTransaction(msgTx)
-	isSSFee := txType == stake.TxTypeSSFee
 	for i, txIn := range msgTx.TxIn {
-		if (i == 0 && isVote) || isTSpend || isSKAEmission || isSSFee {
+		if (i == 0 && isVote) || isTSpend || isSKAEmission {
 			continue
 		}
 
@@ -1711,8 +1691,8 @@ func (mp *TxPool) maybeAcceptTransaction(tx *dcrutil.Tx, isNew, allowHighFees,
 		msgTx = tx.MsgTx()
 
 		for i, txIn := range msgTx.TxIn {
-			// Skip stakebase inputs, treasury spends, SKA emissions, and SSFee.
-			if (i == 0 && isVote) || isTSpend || isSKAEmission || isSSFee {
+			// Skip stakebase inputs, treasury spends, and SKA emissions.
+			if (i == 0 && isVote) || isTSpend || isSKAEmission {
 				continue
 			}
 

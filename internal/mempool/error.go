@@ -42,6 +42,9 @@ const (
 	// transaction.
 	ErrTreasurybase = ErrorKind("ErrTreasurybase")
 
+	// ErrSSFee indicates a transaction is a standalone SSFee transaction.
+	ErrSSFee = ErrorKind("ErrSSFee")
+
 	// ErrExpired indicates a transaction will be expired as of the next block.
 	ErrExpired = ErrorKind("ErrExpired")
 

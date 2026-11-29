@@ -130,24 +130,15 @@ func TestEmissionAuthorizationBasic(t *testing.T) {
 	script.Write(auth.Signature)
 	tx.TxIn[0].SignatureScript = script.Bytes()
 
-	// Create mock chain for testing
-	chain := &BlockChain{
-		chainParams: params,
-		skaEmissionState: &SKAEmissionState{
-			nonces:  make(map[cointype.CoinType]uint64),
-			emitted: make(map[cointype.CoinType]bool),
-		},
-	}
-
 	// Test emission authorization validation
-	if err := validateEmissionAuthorization(auth, chain, params); err != nil {
+	if err := validateEmissionAuthorization(auth, params); err != nil {
 		t.Errorf("Valid authorization failed validation: %v", err)
 	}
 
 	// Test invalid nonce (replay protection)
 	authInvalidNonce := *auth
 	authInvalidNonce.Nonce = 0 // Should be 1
-	if err := validateEmissionAuthorization(&authInvalidNonce, chain, params); err == nil {
+	if err := validateEmissionAuthorization(&authInvalidNonce, params); err == nil {
 		t.Error("Invalid nonce should have failed validation")
 	}
 
@@ -156,14 +147,14 @@ func TestEmissionAuthorizationBasic(t *testing.T) {
 	wrongPubKey := wrongPrivKey.PubKey()
 	authWrongKey := *auth
 	authWrongKey.EmissionKey = wrongPubKey
-	if err := validateEmissionAuthorization(&authWrongKey, chain, params); err == nil {
+	if err := validateEmissionAuthorization(&authWrongKey, params); err == nil {
 		t.Error("Wrong key should have failed validation")
 	}
 
 	// Test unauthorized coin type
 	authWrongCoinType := *auth
 	authWrongCoinType.CoinType = 2 // Not configured in params
-	if err := validateEmissionAuthorization(&authWrongCoinType, chain, params); err == nil {
+	if err := validateEmissionAuthorization(&authWrongCoinType, params); err == nil {
 		t.Error("Wrong coin type should have failed validation")
 	}
 }
@@ -248,39 +239,29 @@ func TestUnauthorizedEmissionPrevention(t *testing.T) {
 		Nonce:       1,
 	}
 
-	// Create mock chain for testing
-	chain := &BlockChain{
-		chainParams: params,
-		skaEmissionState: &SKAEmissionState{
-			nonces:  make(map[cointype.CoinType]uint64),
-			emitted: make(map[cointype.CoinType]bool),
-		},
-	}
-
-	if err := validateEmissionAuthorization(auth, chain, params); err == nil {
+	if err := validateEmissionAuthorization(auth, params); err == nil {
 		t.Error("Should fail when no emission key is configured")
 	}
 
-	// Test 2: Configure a key and test replay protection
+	// Test 2: Configure a key and test replay protection.  Each coin type is
+	// emitted once, so 1 is the only valid nonce.
 	params.SKACoins[1].EmissionKey = privKey.PubKey()
-	// Set nonce in blockchain state instead of params
-	chain.skaEmissionState.nonces[1] = 5 // Simulate 5 emissions already done
 
-	// Should fail with nonce 5 (replay)
+	// Should fail with nonce 5
 	auth.Nonce = 5
-	if err := validateEmissionAuthorization(auth, chain, params); err == nil {
-		t.Error("Should fail with replayed nonce")
+	if err := validateEmissionAuthorization(auth, params); err == nil {
+		t.Error("Should fail with nonce 5")
 	}
 
-	// Should fail with nonce 7 (skipped nonce)
-	auth.Nonce = 7
-	if err := validateEmissionAuthorization(auth, chain, params); err == nil {
-		t.Error("Should fail with skipped nonce")
+	// Should fail with nonce 2
+	auth.Nonce = 2
+	if err := validateEmissionAuthorization(auth, params); err == nil {
+		t.Error("Should fail with nonce 2")
 	}
 
-	// Should succeed with nonce 6 (next valid nonce)
-	auth.Nonce = 6
-	if err := validateEmissionAuthorization(auth, chain, params); err != nil {
-		t.Errorf("Should succeed with next valid nonce: %v", err)
+	// Should succeed with nonce 1
+	auth.Nonce = 1
+	if err := validateEmissionAuthorization(auth, params); err != nil {
+		t.Errorf("Should succeed with nonce 1: %v", err)
 	}
 }

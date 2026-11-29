@@ -393,18 +393,9 @@ func TestValidateAuthorizedSKAEmissionTransactionBasic(t *testing.T) {
 		},
 	}
 
-	// Create mock chain for testing
-	chain := &BlockChain{
-		chainParams: params,
-		skaEmissionState: &SKAEmissionState{
-			nonces:  make(map[cointype.CoinType]uint64),
-			emitted: make(map[cointype.CoinType]bool),
-		},
-	}
-
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := ValidateAuthorizedSKAEmissionTransaction(test.tx, test.blockHeight, chain, params)
+			err := ValidateAuthorizedSKAEmissionTransaction(test.tx, test.blockHeight, params)
 
 			if test.expectError {
 				if err == nil {

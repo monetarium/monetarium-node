@@ -229,6 +229,31 @@ func TestSSFeeDistributesSKAFees(t *testing.T) {
 		g.RejectTipBlock(ErrStakeFees)
 	}
 
+	// Create blocks whose staker or miner SSFee marker encodes the height of
+	// the parent block.
+	//
+	//   ... -> bska5 -> bstalestaker
+	//              \-> bstaleminer
+	staleMarkers := []struct {
+		name   string
+		pos    int
+		marker func(height int64) []byte
+	}{
+		{name: "bstalestaker", pos: 2, marker: func(height int64) []byte {
+			return stake.CreateStakerSSFeeMarker(height, 0)
+		}},
+		{name: "bstaleminer", pos: 1, marker: stake.CreateMinerSSFeeMarker},
+	}
+	for _, test := range staleMarkers {
+		g.SetTip("bska5")
+		g.NextBlock(test.name, nil, nil, g.ReplaceWithNVotes(votes),
+			spendChange(fee), func(b *wire.MsgBlock) {
+				tx := b.STransactions[len(b.STransactions)-test.pos]
+				tx.TxOut[0].PkScript = test.marker(int64(b.Header.Height) - 1)
+			})
+		g.RejectTipBlock(ErrSSFeeMarkerHeight)
+	}
+
 	// Spend the change with fewer votes and distribute the fee in full.
 	//
 	//   ... -> bska5 -> bska4
@@ -274,6 +299,21 @@ func TestSSFeeDistributesSKAFees(t *testing.T) {
 	g.NextBlock("bminerstaker", nil, nil, spendChange(fee),
 		augment(staker, miner))
 	g.RejectTipBlock(ErrBadSSFeeInput)
+
+	// Create a block whose staker and miner SSFee transactions add their
+	// payouts to those of bska4, with a staker marker that encodes the height
+	// of the parent block.
+	//
+	//   ... -> bska4 -> baugstale
+	g.SetTip("bska4")
+	g.NextBlock("baugstale", nil, nil, spendChange(fee),
+		augment(staker, staker), augment(miner, miner),
+		func(b *wire.MsgBlock) {
+			tx := b.STransactions[len(b.STransactions)-staker]
+			tx.TxOut[0].PkScript = stake.CreateStakerSSFeeMarker(
+				int64(b.Header.Height)-1, 0)
+		})
+	g.RejectTipBlock(ErrSSFeeMarkerHeight)
 
 	// Create a block whose staker and miner SSFee transactions add their
 	// payouts to those of bska4.
