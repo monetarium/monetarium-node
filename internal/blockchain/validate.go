@@ -2620,16 +2620,7 @@ func (b *BlockChain) checkBlockContext(block *dcrutil.Block, prevNode *blockNode
 
 	// Validate SKA emission rules for this block
 	// Pass prevNode instead of blockHeight to avoid lock re-acquisition
-	err = CheckSKAEmissionInBlock(block, prevNode, b, b.chainParams)
-	if err != nil {
-		// Conflicts with the recorded emission state are not rule errors.
-		if isSKAEmissionStateError(err) {
-			return err
-		}
-		return ruleError(ErrInvalidSKAEmission, err.Error())
-	}
-
-	return nil
+	return CheckSKAEmissionInBlock(block, prevNode, b, b.chainParams)
 }
 
 // validateBlockSpaceAllocation ensures that the block respects per-coin-type
@@ -4832,12 +4823,12 @@ func CountP2SHSigOps(tx *dcrutil.Tx, isCoinBaseTx bool, isStakeBaseTx bool, view
 	// through ValidateAuthorizedSKAEmissionTransaction which performs:
 	// - Cryptographic signature verification binding to the transaction
 	// - Admin key authorization checks
-	// - Nonce-based replay protection
 	// - Network ID verification
 	// - Emission window and amount validation
 	// This comprehensive validation happens during block validation in
-	// CheckSKAEmissionInBlock, ensuring SKA emissions are secure despite
-	// bypassing standard script checks.
+	// CheckSKAEmissionInBlock, which also enforces that each coin type is
+	// emitted once in the block's ancestry, ensuring SKA emissions are secure
+	// despite bypassing standard script checks.
 	if wire.IsSKAEmissionTransaction(msgTx) {
 		return 0, nil
 	}

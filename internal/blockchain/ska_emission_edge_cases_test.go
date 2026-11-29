@@ -23,15 +23,6 @@ func TestSKAEmissionBasicValidation(t *testing.T) {
 		t.Fatal("SKA coin type 1 not found in simnet params")
 	}
 
-	// Create mock chain for testing
-	chain := &BlockChain{
-		chainParams: params,
-		skaEmissionState: &SKAEmissionState{
-			nonces:  make(map[cointype.CoinType]uint64),
-			emitted: make(map[cointype.CoinType]bool),
-		},
-	}
-
 	t.Run("ValidEmission", func(t *testing.T) {
 		// Calculate expected total emission amount from config
 		expectedEmissionAmount := new(big.Int)
@@ -64,7 +55,7 @@ func TestSKAEmissionBasicValidation(t *testing.T) {
 		signEmissionTx(t, tx, auth, privKey, params)
 
 		// Test at the correct emission height using secure validation
-		err = ValidateAuthorizedSKAEmissionTransaction(tx, int64(config.EmissionHeight), chain, params)
+		err = ValidateAuthorizedSKAEmissionTransaction(tx, int64(config.EmissionHeight), params)
 		if err != nil {
 			t.Errorf("Valid emission transaction should pass: %v", err)
 		}
@@ -136,7 +127,7 @@ func TestSKAEmissionBasicValidation(t *testing.T) {
 		}
 		signEmissionTx(t, tx, auth, privKey, params)
 
-		err = ValidateAuthorizedSKAEmissionTransaction(tx, int64(config.EmissionHeight)+1000, chain, params)
+		err = ValidateAuthorizedSKAEmissionTransaction(tx, int64(config.EmissionHeight)+1000, params)
 		if err == nil {
 			t.Error("Emission at wrong height should fail")
 		}
@@ -176,7 +167,7 @@ func TestSKAEmissionBasicValidation(t *testing.T) {
 		// Modify to use VAR output (should fail validation)
 		tx.TxOut[0].CoinType = cointype.CoinTypeVAR
 
-		err = ValidateAuthorizedSKAEmissionTransaction(tx, int64(config.EmissionHeight), chain, params)
+		err = ValidateAuthorizedSKAEmissionTransaction(tx, int64(config.EmissionHeight), params)
 		if err == nil {
 			t.Error("Emission with VAR output should fail")
 		}

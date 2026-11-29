@@ -15,20 +15,6 @@ import (
 	"github.com/monetarium/monetarium-node/wire"
 )
 
-// mockChainStateForStakeValidation implements ChainStateProvider for testing
-type mockChainStateForStakeValidation struct {
-	emissionOccurred map[cointype.CoinType]bool
-	emissionNonces   map[cointype.CoinType]uint64
-}
-
-func (m *mockChainStateForStakeValidation) HasSKAEmissionOccurred(ct cointype.CoinType) bool {
-	return m.emissionOccurred[ct]
-}
-
-func (m *mockChainStateForStakeValidation) GetSKAEmissionNonce(ct cointype.CoinType) uint64 {
-	return m.emissionNonces[ct]
-}
-
 // TestSKAEmissionStakeValidationHeight tests that SKA emissions are properly
 // rejected before stake validation height.
 func TestSKAEmissionStakeValidationHeight(t *testing.T) {
@@ -47,12 +33,6 @@ func TestSKAEmissionStakeValidationHeight(t *testing.T) {
 				EmissionKey:    &secp256k1.PublicKey{}, // Dummy key for testing
 			},
 		},
-	}
-
-	// Create mock chain state
-	chainState := &mockChainStateForStakeValidation{
-		emissionOccurred: make(map[cointype.CoinType]bool),
-		emissionNonces:   make(map[cointype.CoinType]uint64),
 	}
 
 	// Create a basic SKA emission transaction
@@ -122,7 +102,7 @@ func TestSKAEmissionStakeValidationHeight(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			err := ValidateAuthorizedSKAEmissionTransaction(tx, test.blockHeight, chainState, params)
+			err := ValidateAuthorizedSKAEmissionTransaction(tx, test.blockHeight, params)
 
 			if test.expectError {
 				if err == nil {

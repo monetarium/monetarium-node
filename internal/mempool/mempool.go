@@ -102,10 +102,6 @@ type Config struct {
 	// This is used to prevent duplicate emissions in the mempool.
 	HasSKAEmissionOccurred func(cointype.CoinType) bool
 
-	// GetSKAEmissionNonce defines the function to get the current nonce
-	// for an SKA coin type.
-	GetSKAEmissionNonce func(cointype.CoinType) uint64
-
 	// HasVotePassedAtHeight checks if a consensus vote has passed and is active
 	// at the specified block height. This is used to validate SKA2+ emissions
 	// which require stakeholder approval before they can be mined.
@@ -324,23 +320,6 @@ type TxPool struct {
 
 	// feeCalculator for advanced fee calculation and validation
 	feeCalculator *fees.CoinTypeFeeCalculator
-}
-
-// mempoolChainAdapter adapts the mempool's function-based blockchain access
-// to the interface expected by ValidateAuthorizedSKAEmissionTransaction.
-type mempoolChainAdapter struct {
-	hasEmissionOccurred func(cointype.CoinType) bool
-	getEmissionNonce    func(cointype.CoinType) uint64
-}
-
-// HasSKAEmissionOccurred checks if SKA emission has occurred for the given coin type.
-func (m *mempoolChainAdapter) HasSKAEmissionOccurred(coinType cointype.CoinType) bool {
-	return m.hasEmissionOccurred(coinType)
-}
-
-// GetSKAEmissionNonce returns the current nonce for the given coin type.
-func (m *mempoolChainAdapter) GetSKAEmissionNonce(coinType cointype.CoinType) uint64 {
-	return m.getEmissionNonce(coinType)
 }
 
 // insertVote inserts a vote into the map of block votes.
@@ -1436,15 +1415,9 @@ func (mp *TxPool) maybeAcceptTransaction(tx *dcrutil.Tx, isNew, allowHighFees,
 			}
 		}
 
-		// Create a chain adapter to provide blockchain state access for secure validation
-		chainAdapter := &mempoolChainAdapter{
-			hasEmissionOccurred: mp.cfg.HasSKAEmissionOccurred,
-			getEmissionNonce:    mp.cfg.GetSKAEmissionNonce,
-		}
-
 		// Perform full cryptographic validation including signature verification
 		// This ensures invalid emission transactions cannot enter the mempool
-		if err := blockchain.ValidateAuthorizedSKAEmissionTransaction(msgTx, nextBlockHeight, chainAdapter, mp.cfg.ChainParams); err != nil {
+		if err := blockchain.ValidateAuthorizedSKAEmissionTransaction(msgTx, nextBlockHeight, mp.cfg.ChainParams); err != nil {
 			str := fmt.Sprintf("transaction %v is an invalid authorized SKA emission transaction: %v", txHash, err)
 			return nil, txRuleError(ErrInvalid, str)
 		}
