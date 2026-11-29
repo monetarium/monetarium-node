@@ -1175,8 +1175,9 @@ func newTxOut(amount int64, pkScriptVer uint16, pkScript []byte) *wire.TxOut {
 }
 
 // CreateTicketPurchase creates a ticket purchase spending the first output of
-// the provided transaction.
-func (m *miningHarness) CreateTicketPurchase(sourceTx *dcrutil.Tx, cost int64) (*dcrutil.Tx, error) {
+// the provided transaction.  Any munge functions are invoked with the
+// transaction prior to signing it.
+func (m *miningHarness) CreateTicketPurchase(sourceTx *dcrutil.Tx, cost int64, mungers ...func(*wire.MsgTx)) (*dcrutil.Tx, error) {
 	ticketFee := singleInputTicketSize
 	ticketPrice := cost
 
@@ -1203,6 +1204,9 @@ func (m *miningHarness) CreateTicketPurchase(sourceTx *dcrutil.Tx, cost int64) (
 	tx.AddTxOut(newTxOut(ticketPrice, voteScriptVer, voteScript))
 	tx.AddTxOut(newTxOut(0, commitScriptVer, commitScript))
 	tx.AddTxOut(newTxOut(change, changeScriptVer, changeScript))
+	for _, f := range mungers {
+		f(tx)
+	}
 
 	// Sign the ticket purchase.
 	sigScript, err := sign.SignatureScript(tx, 0,

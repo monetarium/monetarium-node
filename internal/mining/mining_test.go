@@ -6,15 +6,21 @@ package mining
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"math/big"
 	"reflect"
 	"testing"
 
+	"github.com/monetarium/monetarium-node/blockchain/stake"
 	"github.com/monetarium/monetarium-node/chaincfg"
 	"github.com/monetarium/monetarium-node/chaincfg/chainhash"
+	"github.com/monetarium/monetarium-node/dcrec"
+	"github.com/monetarium/monetarium-node/dcrec/secp256k1"
 	"github.com/monetarium/monetarium-node/dcrutil"
 	"github.com/monetarium/monetarium-node/internal/blockchain"
 	"github.com/monetarium/monetarium-node/txscript"
+	"github.com/monetarium/monetarium-node/txscript/sign"
 	"github.com/monetarium/monetarium-node/txscript/stdaddr"
 	"github.com/monetarium/monetarium-node/wire"
 )
@@ -688,4 +694,295 @@ func TestSortParentsByVotes(t *testing.T) {
 			continue
 		}
 	}
+}
+
+// TestNewBlockTemplateVoteFee ensures the SSFee transactions of a template pay
+// the shares of the fees validation distributes, which leave out the fees of a
+// vote and a treasury spend, while the coinbase claims the miner share of every
+// VAR fee.  VAR fees are scaled by the votes and SKA fees are not.
+func TestNewBlockTemplateVoteFee(t *testing.T) {
+	t.Parallel()
+
+	// Pi key to sign treasury spends with, set as the network's only Pi key.
+	piKey, err := hex.DecodeString("62deae1ab2b1ebd96a28c80e870aee325bed359e83d8db2464ef999e616a9eef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	piPubKey := secp256k1.PrivKeyFromBytes(piKey).PubKey().SerializeCompressed()
+
+	// One regular transaction pays txFee and the first vote pays voteFee,
+	// which its ticket's vote fee limit allows.
+	const numTickets, txFee, voteFee, ticketPrice = 5, 5000, 3000, 40000
+	const skaFee = 2_000_000_000_000_000_000 // above the SKA1 relay minimum
+	tests := []struct {
+		name          string
+		voters        int
+		skaFee        int64 // fee of an SKA1 transaction, if any
+		tspendFee     int64 // fee of a treasury spend at a TVI, if any
+		wantStaker    int64
+		wantMiner     int64
+		wantSKAShares int64 // the SKA1 staker and miner SSFee each
+	}{{
+		name:       "five votes",
+		voters:     5,
+		wantStaker: txFee / 2,             // 2500
+		wantMiner:  (txFee + voteFee) / 2, // 4000
+	}, {
+		name:       "three votes",
+		voters:     3,
+		wantStaker: txFee * 3 / 5 / 2,             // 1500
+		wantMiner:  (txFee + voteFee) * 3 / 5 / 2, // 2400
+	}, {
+		name:          "three votes and an SKA1 fee",
+		voters:        3,
+		skaFee:        skaFee,
+		wantStaker:    txFee * 3 / 5 / 2,
+		wantMiner:     (txFee + voteFee) * 3 / 5 / 2,
+		wantSKAShares: skaFee / 2,
+	}, {
+		name:       "five votes and a treasury spend",
+		voters:     5,
+		tspendFee:  1000,
+		wantStaker: txFee / 2,                    // 2500
+		wantMiner:  (txFee + voteFee + 1000) / 2, // 4500
+	}}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			params := chaincfg.MainNetParams()
+			params.PiKeys = [][]byte{piPubKey}
+			harness, spendableOuts, err := newMiningHarness(params)
+			if err != nil {
+				t.Fatalf("error creating mining harness: %v", err)
+			}
+			address, err := stdaddr.DecodeAddress(
+				"Msepfi5oGbZFsiaHkLHRo8R23bqgmy84RUf", harness.chainParams)
+			if err != nil {
+				t.Fatalf("error decoding address: %v", err)
+			}
+
+			baseTx, err := harness.CreateSignedTx(spendableOuts, numTickets+1)
+			if err != nil {
+				t.Fatalf("unable to create transaction: %v", err)
+			}
+			harness.AddFakeUTXO(baseTx, harness.chain.bestState.Height, 1,
+				harness.chain.isTreasuryAgendaActive)
+			txs := make([]*dcrutil.Tx, numTickets+1)
+			for i := range txs {
+				txs[i], err = harness.CreateSignedTx([]spendableOutput{
+					txOutToSpendableOut(baseTx, uint32(i),
+						wire.TxTreeRegular)}, 1,
+					func(tx *wire.MsgTx) { tx.TxOut[0].Value -= txFee })
+				if err != nil {
+					t.Fatalf("unable to create transaction: %v", err)
+				}
+			}
+			allowVoteFee := func(tx *wire.MsgTx) {
+				ver, script := harness.payAddr.RewardCommitmentScript(
+					ticketPrice+singleInputTicketSize, 1<<20, ticketPrice)
+				tx.TxOut[1] = newTxOut(0, ver, script)
+			}
+			tickets := make([]*dcrutil.Tx, numTickets)
+			ticketHashes := make([]chainhash.Hash, numTickets)
+			for i := range tickets {
+				tickets[i], err = harness.CreateTicketPurchase(txs[i],
+					ticketPrice, allowVoteFee)
+				if err != nil {
+					t.Fatalf("unable to create ticket purchase "+
+						"transaction: %v", err)
+				}
+				ticketHashes[i] = tickets[i].MsgTx().TxHash()
+			}
+			harness.chain.bestState.Height = params.StakeEnabledHeight + 1
+			for i, ticket := range tickets {
+				harness.AddFakeUTXO(ticket, harness.chain.bestState.Height,
+					uint32(i+1), harness.chain.isTreasuryAgendaActive)
+			}
+
+			// A treasury spend is mined only in a block at a TVI.
+			harness.chain.bestState.Height = params.StakeValidationHeight
+			if test.tspendFee > 0 {
+				tvi := int64(params.TreasuryVoteInterval)
+				nextHeight := (params.StakeValidationHeight/tvi + 1) * tvi
+				harness.chain.bestState.Height = nextHeight - 1
+				harness.chain.maxTreasuryExpenditure = 1e8
+				tspend := newVoteFeeTestTSpend(t, piKey,
+					uint32(nextHeight+2), 1e6, test.tspendFee)
+				_, err := harness.AddTransactionToTxSource(tspend)
+				if err != nil {
+					t.Fatalf("unable to add tspend to the tx source: %v", err)
+				}
+			}
+			harness.chain.bestState.NextWinningTickets = ticketHashes
+			for i, ticket := range tickets[:test.voters] {
+				var mungers []func(*wire.MsgTx)
+				if i == 0 {
+					mungers = append(mungers, func(tx *wire.MsgTx) {
+						tx.TxOut[2].Value -= voteFee
+					})
+				}
+				vote, err := harness.CreateVote(ticket, mungers...)
+				if err != nil {
+					t.Fatalf("unable to create vote: %v", err)
+				}
+				_, err = harness.AddTransactionToTxSource(vote)
+				if err != nil {
+					t.Fatalf("unable to add vote to the tx source: %v", err)
+				}
+			}
+			_, err = harness.AddTransactionToTxSource(txs[numTickets])
+			if err != nil {
+				t.Fatalf("unable to add transaction to the tx source: %v",
+					err)
+			}
+			if test.skaFee > 0 {
+				skaTx := newVoteFeeTestSKATx(t, harness, test.skaFee)
+				_, err := harness.AddTransactionToTxSource(skaTx)
+				if err != nil {
+					t.Fatalf("unable to add SKA1 transaction to the tx "+
+						"source: %v", err)
+				}
+			}
+
+			blockTemplate, err := harness.generator.NewBlockTemplate(address)
+			if err != nil {
+				t.Fatalf("unexpected err generating block template: %v", err)
+			}
+			block := blockTemplate.Block
+			if got := block.Header.Voters; got != uint16(test.voters) {
+				t.Fatalf("template has %d votes, want %d", got, test.voters)
+			}
+			var numTSpends, numSKATxns int
+			for _, tx := range block.Transactions {
+				if tx.TxOut[0].CoinType.IsSKA() {
+					numSKATxns++
+				}
+			}
+
+			var gotStaker int64
+			gotSKA := make(map[stake.SSFeeMarkerType]*big.Int)
+			for _, stx := range block.STransactions {
+				switch stake.DetermineTxType(stx) {
+				case stake.TxTypeTSpend:
+					numTSpends++
+				case stake.TxTypeSSFee:
+					if !stx.TxOut[0].CoinType.IsSKA() {
+						gotStaker += stx.TxOut[1].Value
+						continue
+					}
+					marker := stake.HasSSFeeMarker(stx.TxOut[0].PkScript)
+					if gotSKA[marker] != nil {
+						t.Fatalf("two SKA1 SSFee transactions of type %d",
+							marker)
+					}
+					gotSKA[marker] = stx.TxOut[1].SKAValue
+				}
+			}
+			if wantTSpends := min(test.tspendFee, 1); numTSpends != int(wantTSpends) {
+				t.Fatalf("template has %d treasury spends, want %d",
+					numTSpends, wantTSpends)
+			}
+			if wantSKATxns := min(test.skaFee, 1); numSKATxns != int(wantSKATxns) {
+				t.Fatalf("template has %d SKA1 transactions, want %d",
+					numSKATxns, wantSKATxns)
+			}
+			if gotStaker != test.wantStaker {
+				t.Fatalf("staker SSFee pays %d, want %d", gotStaker,
+					test.wantStaker)
+			}
+			if got := -blockTemplate.Fees[0].Int64(); got != test.wantMiner {
+				t.Fatalf("coinbase claims %d in fees, want %d", got,
+					test.wantMiner)
+			}
+			for _, marker := range []stake.SSFeeMarkerType{
+				stake.SSFeeMarkerStaker, stake.SSFeeMarkerMiner} {
+
+				got, want := gotSKA[marker], big.NewInt(test.wantSKAShares)
+				if got == nil {
+					got = new(big.Int)
+				}
+				if got.Cmp(want) != 0 {
+					t.Fatalf("SKA1 SSFee of type %d pays %v, want %v",
+						marker, got, want)
+				}
+			}
+		})
+	}
+}
+
+// newVoteFeeTestSKATx returns a signed SKA1 transaction paying fee that spends
+// a fake SKA1 output of the harness's pay script.
+func newVoteFeeTestSKATx(t *testing.T, harness *miningHarness, fee int64) *dcrutil.Tx {
+	t.Helper()
+
+	amount := new(big.Int).Mul(big.NewInt(fee), big.NewInt(10))
+	fund := wire.NewMsgTx()
+	fund.Version = wire.TxVersionTreasury
+	fund.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Index: 1},
+		Sequence:         wire.MaxTxInSequenceNum,
+	})
+	fund.AddTxOut(&wire.TxOut{CoinType: 1, SKAValue: amount,
+		Version: harness.payScriptVer, PkScript: harness.payScript})
+	fundTx := dcrutil.NewTx(fund)
+	height := harness.chain.bestState.Height
+	harness.AddFakeUTXO(fundTx, height, 0, harness.chain.isTreasuryAgendaActive)
+
+	tx := wire.NewMsgTx()
+	tx.Version = wire.TxVersionTreasury
+	tx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: wire.OutPoint{Hash: *fundTx.Hash(),
+			Tree: wire.TxTreeRegular},
+		Sequence:    wire.MaxTxInSequenceNum,
+		SKAValueIn:  amount,
+		BlockHeight: uint32(height),
+	})
+	tx.AddTxOut(&wire.TxOut{CoinType: 1,
+		SKAValue: new(big.Int).Sub(amount, big.NewInt(fee)),
+		Version:  harness.payScriptVer, PkScript: harness.payScript})
+	sigScript, err := sign.SignatureScript(tx, 0, harness.payScript,
+		txscript.SigHashAll, harness.signKey, dcrec.STEcdsaSecp256k1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.TxIn[0].SignatureScript = sigScript
+	return dcrutil.NewTx(tx)
+}
+
+// newVoteFeeTestTSpend returns a treasury spend signed with piKey that pays
+// amount to an OP_TRUE P2SH script and fee.
+func newVoteFeeTestTSpend(t *testing.T, piKey []byte, expiry uint32, amount,
+	fee int64) *dcrutil.Tx {
+
+	t.Helper()
+	tx := wire.NewMsgTx()
+	tx.Version = wire.TxVersionTreasury
+	tx.Expiry = expiry
+	var opRetScript [1 + 1 + 32]byte
+	opRetScript[0] = txscript.OP_RETURN
+	opRetScript[1] = txscript.OP_DATA_32
+	binary.LittleEndian.PutUint64(opRetScript[2:], uint64(amount+fee))
+	tx.AddTxOut(wire.NewTxOut(0, opRetScript[:]))
+	p2shOpTrue, err := hex.DecodeString("a914f5a8302ee8695bf836258b8f2b57b38a0be14e4787")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.AddTxOut(wire.NewTxOut(amount, append([]byte{txscript.OP_TGEN},
+		p2shOpTrue...)))
+	tx.AddTxIn(&wire.TxIn{
+		PreviousOutPoint: *wire.NewOutPoint(&chainhash.Hash{},
+			wire.MaxPrevOutIndex, wire.TxTreeRegular),
+		Sequence:    wire.MaxTxInSequenceNum,
+		ValueIn:     amount + fee,
+		BlockHeight: wire.NullBlockHeight,
+		BlockIndex:  wire.NullBlockIndex,
+	})
+	sigScript, err := sign.TSpendSignatureScript(tx, piKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.TxIn[0].SignatureScript = sigScript
+	return dcrutil.NewTx(tx)
 }
